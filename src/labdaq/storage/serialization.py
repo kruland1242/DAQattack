@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, is_dataclass
+from dataclasses import fields, is_dataclass
 from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
@@ -13,7 +13,11 @@ from types import MappingProxyType
 def to_primitive(value: object) -> object:
     """Convert supported immutable records to deterministic JSON values."""
     if is_dataclass(value) and not isinstance(value, type):
-        return to_primitive(asdict(value))
+        return {
+            field.name: to_primitive(getattr(value, field.name))
+            for field in fields(value)
+            if not (field.metadata.get("omit_if_none") and getattr(value, field.name) is None)
+        }
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, (datetime, date)):

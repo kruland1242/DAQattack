@@ -60,7 +60,12 @@ from labdaq.application.readiness_service import RawDiagnosticConfirmation
 from labdaq.domain.enums import SignalStage
 from labdaq.domain.plotting import ExportFormat, ExportProduct, PlotRepresentation
 from labdaq.domain.serialization import canonical_sha256
-from labdaq.errors import DependencyUnavailableError, ErrorSeverity, LabDAQError
+from labdaq.errors import (
+    DependencyUnavailableError,
+    ErrorSeverity,
+    InvalidSessionParentError,
+    LabDAQError,
+)
 from labdaq.gui.background import KeyedBackgroundRunner
 from labdaq.gui.field_help import (
     bind_field_help,
@@ -90,6 +95,7 @@ if TYPE_CHECKING:
         ReadinessDecision,
     )
     from labdaq.application.session_catalog_service import SessionCatalog, SessionCatalogEntry
+    from labdaq.domain.models import HardwareProfile
     from labdaq.domain.plotting import ExportManifest, ExportProgress, SampleRange
     from labdaq.ports.acquisition import AcquisitionFaultSummary
     from labdaq.ports.operator import (
@@ -111,6 +117,20 @@ if TYPE_CHECKING:
     from labdaq.ports.session import RecordedSessionCompletion, SessionFaultSummary
 
 _LOG = logging.getLogger(__name__)
+_OPEN_ACTIONS = ("open-monitor-start", "open-record", "open-record-stop", "open-monitor-stop")
+_SESSION_DISCARD_BLOCKERS = (
+    "catalog",
+    "review",
+    "review-plot",
+    "review-time",
+    "review-fft",
+    "review-psd",
+    "review-extrema",
+    "review-detect",
+    "review-artifacts",
+    "export",
+    "session-discard",
+)
 
 
 class _ProgressRelay(QObject):
@@ -245,6 +265,12 @@ class LabDAQMainWindow(QMainWindow):
         self.functional_preview = presenter.services.functional_preview
         self._launch_profile_path = profile_path
         self._launch_configuration_path = configuration_path
+        self._automatic_hardware_profiles = (
+            presenter.services.mode == "ni"
+            and profile_path is None
+            and configuration_path is None
+            and template_id in {"raw-voltage-v1", "raw-voltage-v2"}
+        )
         self._launch_qualification_plan_path = (
             qualification_plan if isinstance(qualification_plan, Path) else None
         )
@@ -272,6 +298,8 @@ class LabDAQMainWindow(QMainWindow):
         self._open_record_wait_submitted = False
         self._review: SessionReviewSnapshot | None = None
         self._review_path: Path | None = None
+        self._discarding_path: Path | None = None
+        self._recording_plot_visibility: tuple[Path, frozenset[str]] | None = None
         self._transient_result: TransientDetectionResult | None = None
         self._export_cancel = Event()
         self._review_detection_cancel = Event()
@@ -370,6 +398,7 @@ class LabDAQMainWindow(QMainWindow):
             (self.global_status, "shell.readiness_status"),
             (self.profile_selector, "setup.profile"),
             (self.profile_label, "setup.profile_identity"),
+            (self.hide_disabled_channels, "setup.hide_disabled_channels"),
             (self.discovery_label, "setup.discovery"),
             (self.sample_rate_selector, "acquisition.sample_rate_hz"),
             (self.read_interval_label, "acquisition.read_interval"),
@@ -519,10 +548,10 @@ class LabDAQMainWindow(QMainWindow):
         identity_layout = QHBoxLayout(identity_group)
         self.profile_label = QLabel()
         self.profile_selector = QComboBox()
-        self.profile_selector.addItem(
-            self.presenter.services.profile.hardware_profile_id,
-            self.presenter.services.profile.hardware_profile_id,
-        )
+        self.profile_selector.setAccessibleName("Detected DAQ hardware")
+        self.profile_selector.setPlaceholderText("No DAQ hardware detected")
+        self.profile_selector.setEnabled(False)
+        self.profile_selector.activated.connect(self._select_detected_hardware)
         self.discovery_label = QLabel("Not checked")
         self.discover_button = QPushButton("Refresh hardware")
         self.discover_button.clicked.connect(self._submit_discovery)
@@ -557,8 +586,7 @@ class LabDAQMainWindow(QMainWindow):
         self.sample_rate_selector = QComboBox()
         self.sample_rate_selector.setObjectName("acquisition_sample_rate_hz")
         self.sample_rate_selector.setEditable(False)
-        for rate in self.presenter.services.profile.application_supported_sample_rates_hz:
-            self.sample_rate_selector.addItem(f"{rate:,.6f}".rstrip("0").rstrip("."), rate)
+        self.sample_rate_selector.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.sample_rate_selector.currentIndexChanged.connect(self._edit_sample_rate)
         form.addWidget(QLabel("Sample rate (Hz)"), 6, 1)
         form.addWidget(self.sample_rate_selector, 7, 1)
@@ -622,6 +650,9 @@ class LabDAQMainWindow(QMainWindow):
         self.continue_button.clicked.connect(self._continue_to_acquisition)
         layout.addWidget(self.continue_button)
 
+        self.hide_disabled_channels = QCheckBox("Hide disabled channels")
+        self.hide_disabled_channels.toggled.connect(self._apply_channel_visibility)
+        layout.addWidget(self.hide_disabled_channels)
         self.channel_table = QTableWidget(0, 7)
         self.channel_table.setHorizontalHeaderLabels(
             ["Order", "Enabled", "Logical ID", "Role", "Physical", "Sensor", "Calibration"]
@@ -762,6 +793,7 @@ class LabDAQMainWindow(QMainWindow):
             self.acquisition_mode.addItem("Qualified acquisition", "qualified")
         self.acquisition_mode.currentIndexChanged.connect(self._acquisition_mode_changed)
         self.open_channel = QLabel("All enabled channels")
+        self.open_channel.setWordWrap(True)
         self.diagnostic_start_button = QPushButton("Start raw diagnostic")
         self.diagnostic_start_button.setEnabled(False)
         self.diagnostic_start_button.clicked.connect(self._request_raw_diagnostic)
@@ -891,6 +923,10 @@ class LabDAQMainWindow(QMainWindow):
         self.session_refresh_button = QPushButton("Refresh")
         self.session_review_button = QPushButton("Review selected")
         self.session_review_button.setEnabled(False)
+        self.session_discard_button = QPushButton("Discard selected…")
+        self.session_discard_button.setEnabled(False)
+        self.session_discard_button.clicked.connect(self._discard_selected_session)
+        self.browser_root.textChanged.connect(self._update_discard_button)
         choose.clicked.connect(self._choose_browser_root)
         self.session_refresh_button.clicked.connect(self._scan_sessions)
         self.session_review_button.clicked.connect(self._review_selected_session)
@@ -898,6 +934,7 @@ class LabDAQMainWindow(QMainWindow):
         controls.addWidget(choose)
         controls.addWidget(self.session_refresh_button)
         controls.addWidget(self.session_review_button)
+        controls.addWidget(self.session_discard_button)
         layout.addLayout(controls)
         self.session_browser_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.session_browser_splitter.setObjectName("sessionBrowserSplitter")
@@ -1133,6 +1170,7 @@ class LabDAQMainWindow(QMainWindow):
                 self.review_analysis_splitter: (3, 2),
                 self.review_details_splitter: (1, 1, 1),
             },
+            initially_minimized=("analysis", "events", "detected_events", "exports"),
         )
         layout.addWidget(self.review_layout.toolbar)
         export_status = QHBoxLayout()
@@ -1145,6 +1183,7 @@ class LabDAQMainWindow(QMainWindow):
         export_status.addWidget(self.export_cancel_button)
         layout.addLayout(export_status)
         self._catalog_entries: tuple[SessionCatalogEntry, ...] = ()
+        self._catalog_parent: Path | None = None
         return page
 
     def _create_plot_panel(self, title: str) -> QWidget:
@@ -1156,7 +1195,7 @@ class LabDAQMainWindow(QMainWindow):
             return unavailable
 
     def _render_draft(self) -> None:
-        profile = self.presenter.services.profile
+        profile = self.presenter.profile_for_draft(self.draft)
         self.profile_label.setText(f"{profile.hardware_profile_id} rev {profile.profile_revision}")
         if (
             self.functional_preview
@@ -1185,13 +1224,42 @@ class LabDAQMainWindow(QMainWindow):
             self._mark_field(editor, path)
         selected_rate = field_value(self.draft.raw_fields, "acquisition.sample_rate_hz")
         self.sample_rate_selector.blockSignals(True)
-        if isinstance(selected_rate, (int, float)) and not isinstance(selected_rate, bool):
-            for index in range(self.sample_rate_selector.count()):
-                if float(self.sample_rate_selector.itemData(index)) == float(selected_rate):
-                    self.sample_rate_selector.setCurrentIndex(index)
-                    break
+        editable = profile.sample_rate_range_hz is not None
+        if self.sample_rate_selector.isEditable() != editable:
+            self.sample_rate_selector.setEditable(editable)
+            if editable:
+                rate_editor = self.sample_rate_selector.lineEdit()
+                assert rate_editor is not None
+                rate_editor.editingFinished.connect(self._edit_custom_sample_rate)
+        self.field_editors["acquisition.duration_s"].setEnabled(not editable)
+        rates = profile.application_supported_sample_rates_hz
+        if (
+            tuple(
+                self.sample_rate_selector.itemData(index)
+                for index in range(self.sample_rate_selector.count())
+            )
+            != rates
+        ):
+            self.sample_rate_selector.clear()
+            for rate in rates:
+                label = (
+                    str(rate)
+                    if editable and not float(rate).is_integer()
+                    else f"{rate:,.6f}".rstrip("0").rstrip(".")
+                )
+                self.sample_rate_selector.addItem(label, rate)
+        index = self.sample_rate_selector.findData(selected_rate)
+        self.sample_rate_selector.setCurrentIndex(index)
+        if editable and index < 0:
+            self.sample_rate_selector.setEditText(
+                "" if selected_rate is None else str(selected_rate)
+            )
         self.sample_rate_selector.blockSignals(False)
         self._mark_field(self.sample_rate_selector, "acquisition.sample_rate_hz")
+        if editable and not any(
+            issue.field_path == "acquisition.sample_rate_hz" for issue in self.draft.issues
+        ):
+            set_field_notice(self.sample_rate_selector, profile.sample_rate_requirement())
         chunk_size = field_value(self.draft.raw_fields, "acquisition.chunk_size")
         if (
             isinstance(selected_rate, (int, float))
@@ -1219,32 +1287,22 @@ class LabDAQMainWindow(QMainWindow):
         channels = raw_channels if isinstance(raw_channels, tuple) else ()
         self.channel_table.blockSignals(True)
         self.channel_table.setRowCount(len(channels))
+        discovered_channels = self._discovered_channel_names()
         for row, raw in enumerate(channels):
             channel = cast("dict[str, object]", raw)
             physical = cast("dict[str, object]", channel.get("physical_channel", {}))
-            physical_label = (
-                f"{physical.get('module_id', '')}/ai{physical.get('channel_index', '')}"
-            )
-            if self.hardware.discovery is not None:
-                modules = [
-                    module
-                    for device in self.hardware.discovery.devices
-                    for module in device.modules
-                    if any(
-                        module.model == configured.model
-                        for configured in self.presenter.services.profile.modules
-                    )
+            physical_module = physical.get("module_id", "")
+            if profile != self.presenter.services.profile:
+                physical_module = profile.devices[0].alias or physical_module
+            physical_label = f"{physical_module}/ai{physical.get('channel_index', '')}"
+            if discovered_channels is not None:
+                suffix = f"/ai{physical.get('channel_index', '')}".casefold()
+                available = [
+                    name for name in discovered_channels if name.casefold().endswith(suffix)
                 ]
-                if len(modules) == 1:
-                    suffix = f"/ai{physical.get('channel_index', '')}".casefold()
-                    available = [
-                        name
-                        for name in modules[0].available_channels
-                        if name.casefold().endswith(suffix)
-                    ]
-                    physical_label = (
-                        available[0] if len(available) == 1 else f"{physical_label} (unavailable)"
-                    )
+                physical_label = (
+                    available[0] if len(available) == 1 else f"{physical_label} (unavailable)"
+                )
             values = (
                 channel.get("channel_order"),
                 "Yes" if channel.get("enabled") else "No",
@@ -1264,9 +1322,8 @@ class LabDAQMainWindow(QMainWindow):
                     )
                 set_described_table_item(self.channel_table, row, column, item)
         self.channel_table.blockSignals(False)
+        self._apply_channel_visibility()
         self._render_selected_channel()
-        if self.channel_table.rowCount() and self.channel_table.currentRow() < 0:
-            self.channel_table.selectRow(0)
         if hasattr(self, "open_channel"):
             if self.draft.normalized is not None:
                 by_id = {channel.channel_id: channel for channel in self.draft.normalized.channels}
@@ -1280,6 +1337,43 @@ class LabDAQMainWindow(QMainWindow):
             else:
                 self.open_channel.setText("All enabled channels (configuration invalid)")
         self._update_readiness()
+
+    def _discovered_channel_names(self) -> tuple[str, ...] | None:
+        discovery = self.hardware.discovery
+        if discovery is None:
+            return None
+        validation = self.hardware.validation
+        if validation is not None and validation.selected_module_id is not None:
+            for device in discovery.devices:
+                if device.device_id == validation.selected_device_id:
+                    for module in device.modules:
+                        if module.module_id == validation.selected_module_id:
+                            return module.available_channels
+        profile_modules = self.presenter.profile_for_draft(self.draft).modules
+        candidates = [
+            module
+            for device in discovery.devices
+            for module in device.modules
+            if any(module.model == configured.model for configured in profile_modules)
+        ]
+        return candidates[0].available_channels if len(candidates) == 1 else None
+
+    def _apply_channel_visibility(self) -> None:
+        first_visible = -1
+        for row in range(self.channel_table.rowCount()):
+            item = self.channel_table.item(row, 1)
+            hidden = self.hide_disabled_channels.isChecked() and (
+                item is not None and item.checkState() != Qt.CheckState.Checked
+            )
+            self.channel_table.setRowHidden(row, hidden)
+            if not hidden and first_visible < 0:
+                first_visible = row
+        current = self.channel_table.currentRow()
+        if current < 0 or self.channel_table.isRowHidden(current):
+            if first_visible >= 0:
+                self.channel_table.selectRow(first_visible)
+            else:
+                self.channel_table.setCurrentCell(-1, -1)
 
     def _channel_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() != 1 or self._closing:
@@ -1381,6 +1475,13 @@ class LabDAQMainWindow(QMainWindow):
                 self._mark_field(editor, path)
 
     def _background_busy_changed(self, key: str, busy: bool) -> None:
+        if key in _SESSION_DISCARD_BLOCKERS:
+            self._update_discard_button()
+        hardware_owned = self._hardware_is_owned()
+        self.profile_selector.setEnabled(
+            self.profile_selector.count() > 0 and not hardware_owned and not self._closing
+        )
+        self.channel_table.setEnabled(not hardware_owned and not self._closing)
         if key == "discovery":
             self.discover_button.setEnabled(
                 not busy and self.presenter.services.daq is not None and not self._closing
@@ -1424,7 +1525,7 @@ class LabDAQMainWindow(QMainWindow):
                 )
                 and not self._closing
             )
-        elif key in {"open-monitor-start", "open-record", "open-record-stop", "open-monitor-stop"}:
+        elif key in _OPEN_ACTIONS:
             if busy:
                 self.open_start_button.setEnabled(False)
                 self.open_record_button.setEnabled(False)
@@ -1538,7 +1639,25 @@ class LabDAQMainWindow(QMainWindow):
         value = self.sample_rate_selector.itemData(index)
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return
-        self.draft = self.presenter.update_field("acquisition.sample_rate_hz", float(value))
+        self._apply_sample_rate(float(value))
+
+    def _edit_custom_sample_rate(self) -> None:
+        if self._closing or not self.sample_rate_selector.isEditable():
+            return
+        text = self.sample_rate_selector.currentText().strip()
+        index = self.sample_rate_selector.currentIndex()
+        if index >= 0 and text == self.sample_rate_selector.itemText(index):
+            return
+        try:
+            value: object = float(text)
+        except ValueError:
+            value = text
+        self._apply_sample_rate(value)
+
+    def _apply_sample_rate(self, value: object) -> None:
+        if value == field_value(self.draft.raw_fields, "acquisition.sample_rate_hz"):
+            return
+        self.draft = self.presenter.update_field("acquisition.sample_rate_hz", value)
         self.qualification = QualificationPresentation()
         self._queue_hardware_refresh()
         self._render_draft()
@@ -1604,11 +1723,8 @@ class LabDAQMainWindow(QMainWindow):
         self._run_pending_hardware_refresh()
 
     def _queue_hardware_refresh(self) -> None:
-        self.hardware = HardwarePresentation(unavailable=self.presenter.services.startup_message)
+        self.hardware = replace(self.hardware, validation=None, validation_key=None)
         self._hardware_refresh_pending = True
-        if self.draft.normalized is None:
-            self.discovery_label.setText("Waiting for valid acquisition settings")
-            return
         self.discovery_label.setText("Hardware recheck scheduled")
         self._hardware_refresh_timer.start()
 
@@ -1618,7 +1734,20 @@ class LabDAQMainWindow(QMainWindow):
             "stopping",
         }
         monitor_active = self._open_status is not None and self._open_status.active
-        return run_active or monitor_active or self.runner.busy("qualification")
+        return (
+            run_active
+            or monitor_active
+            or any(
+                self.runner.busy(key)
+                for key in (
+                    "qualification",
+                    "launch",
+                    "diagnostic-launch",
+                    "functional-launch",
+                    "open-monitor-start",
+                )
+            )
+        )
 
     def _run_pending_hardware_refresh(self) -> None:
         if not self._hardware_refresh_pending or self._closing:
@@ -1626,10 +1755,6 @@ class LabDAQMainWindow(QMainWindow):
         if self.presenter.services.daq is None:
             self.discovery_label.setText("Driver unavailable")
             self.discover_button.setEnabled(False)
-            self._update_readiness()
-            return
-        if self.draft.normalized is None:
-            self.discovery_label.setText("Waiting for valid acquisition settings")
             self._update_readiness()
             return
         if self._hardware_is_owned():
@@ -1645,7 +1770,7 @@ class LabDAQMainWindow(QMainWindow):
             "discovery",
             lambda: self.presenter.refresh_hardware(draft),
             on_success=self._hardware_ready,
-            on_failure=self._handle_failure,
+            on_failure=self._hardware_refresh_failed,
         )
 
     def _hardware_ready(self, presentation: object) -> None:
@@ -1656,15 +1781,114 @@ class LabDAQMainWindow(QMainWindow):
             self._hardware_refresh_timer.start()
             return
         self.hardware = refreshed
+        self._render_detected_hardware(refreshed)
+        if self._automatic_hardware_profiles and self._select_available_profile():
+            return
         validation = self.hardware.validation
-        self.discovery_label.setText(
-            "Compatible"
-            if validation is not None and validation.accepted
-            else "Configuration mismatch"
-        )
+        if refreshed.discovery is None or not refreshed.discovery.devices:
+            self.discovery_label.setText("No DAQ hardware detected")
+        elif validation is None:
+            self.discovery_label.setText("Waiting for valid acquisition settings")
+        else:
+            self.discovery_label.setText(
+                "Compatible" if validation.accepted else "Configuration mismatch"
+            )
         if validation is not None and validation.accepted and self.presenter.services.mode == "ni":
             self._remember_validated_paths()
         self._render_draft()
+
+    def _select_available_profile(self) -> bool:
+        discovery = self.hardware.discovery
+        if discovery is None:
+            return False
+        profiles = tuple(
+            (device, profile)
+            for device in discovery.devices
+            if (profile := self.presenter.profile_for_device(device)) is not None
+        )
+        current = self.presenter.profile_for_draft(self.draft)
+        if not profiles or any(profile == current for _, profile in profiles):
+            return False
+        device, profile = next(
+            (pair for pair in profiles if pair[1] == self.presenter.services.profile),
+            profiles[0],
+        )
+        self.profile_selector.setCurrentIndex(self.profile_selector.findData(device.device_id))
+        self._switch_raw_profile(profile)
+        return True
+
+    def _select_detected_hardware(self, index: int) -> None:
+        discovery = self.hardware.discovery
+        if not self._automatic_hardware_profiles or discovery is None or self._hardware_is_owned():
+            return
+        key = self.profile_selector.itemData(index)
+        device = next(
+            (
+                device
+                for device in discovery.devices
+                if device.device_id == key
+                or any(module.module_id == key for module in device.modules)
+            ),
+            None,
+        )
+        if device is not None:
+            profile = self.presenter.profile_for_device(device)
+            if profile is None:
+                self._render_detected_hardware(self.hardware)
+                self.statusBar().showMessage(f"No raw acquisition profile for {device.model}.")
+            elif profile != self.presenter.profile_for_draft(self.draft):
+                self._switch_raw_profile(profile)
+
+    def _switch_raw_profile(self, profile: HardwareProfile) -> None:
+        self.draft = self.presenter.select_raw_profile(profile)
+        self.acquisition_mode.setCurrentIndex(0)
+        self._queue_hardware_refresh()
+        self._render_draft()
+        self._submit_destination_check()
+
+    def _render_detected_hardware(self, hardware: HardwarePresentation) -> None:
+        selector = self.profile_selector
+        previous = selector.currentData()
+        selector.clear()
+        validation = hardware.validation
+        if validation is not None and not validation.accepted:
+            validation = None
+        selected_device_id = validation.selected_device_id if validation is not None else None
+        selected_module_id = validation.selected_module_id if validation is not None else None
+        active_module = -1
+        if hardware.discovery is not None:
+            for device in hardware.discovery.devices:
+                selected = device.device_id == selected_device_id
+                simulation = " (simulated)" if device.simulated else ""
+                suffix = simulation
+                if selected:
+                    suffix += " (profile match)"
+                selector.addItem(f"{device.model} [{device.alias}]{suffix}", device.device_id)
+                for module in device.modules:
+                    if module.module_id == device.device_id:
+                        if selected and module.module_id == selected_module_id:
+                            active_module = selector.count() - 1
+                        continue
+                    suffix = simulation
+                    if selected and module.module_id == selected_module_id:
+                        active_module = selector.count()
+                        suffix += " (profile match)"
+                    selector.addItem(
+                        f"{device.alias} / {module.model} (slot {module.slot + 1}){suffix}",
+                        module.module_id,
+                    )
+        index = selector.findData(previous) if previous is not None else -1
+        if index < 0 or (self._automatic_hardware_profiles and active_module >= 0):
+            index = active_module if active_module >= 0 else 0
+        selector.setCurrentIndex(index)
+        selector.setEnabled(selector.count() > 0 and not self._hardware_is_owned())
+
+    def _hardware_refresh_failed(self, error: BaseException) -> None:
+        self.hardware = HardwarePresentation()
+        self._render_detected_hardware(self.hardware)
+        self.discovery_label.setText("Hardware discovery failed")
+        self._render_draft()
+        self._handle_failure(error)
 
     def _remember_validated_paths(self) -> None:
         mode = (
@@ -1741,6 +1965,7 @@ class LabDAQMainWindow(QMainWindow):
         }
         open_active = self._open_status is not None and self._open_status.active
         active = active or open_active
+        base_profile = self._uses_base_profile()
         self.continue_button.setEnabled(
             (
                 self.readiness.eligible
@@ -1780,12 +2005,12 @@ class LabDAQMainWindow(QMainWindow):
                 and not self.runner.busy("qualification")
                 and not self._closing
             )
-            self.open_record_button.setEnabled(False)
-            self.open_end_button.setEnabled(False)
+            self._update_open_recording_controls()
             self.open_channel.setEnabled(not active and not self._closing)
-            self.acquisition_mode.setEnabled(not active and not self._closing)
+            self.acquisition_mode.setEnabled(base_profile and not active and not self._closing)
         self.qualification_start.setEnabled(
-            self.draft.valid
+            base_profile
+            and self.draft.valid
             and self.presenter.services.qualification_runner_factory is not None
             and not self.runner.busy("qualification")
             and not active
@@ -1879,10 +2104,11 @@ class LabDAQMainWindow(QMainWindow):
         self.open_start_button.setEnabled(
             enabled and open_mode and self.presenter.services.open_acquisition is not None
         )
-        self.open_record_button.setEnabled(False)
-        self.open_end_button.setEnabled(False)
+        self._update_open_recording_controls()
         self.open_channel.setEnabled(not active and not self._closing)
-        self.acquisition_mode.setEnabled(not active and not self._closing)
+        self.acquisition_mode.setEnabled(
+            self._uses_base_profile() and not active and not self._closing
+        )
         if eligible:
             self.global_status.setText(
                 "Ready for open raw-voltage monitoring"
@@ -2033,6 +2259,7 @@ class LabDAQMainWindow(QMainWindow):
     def _catalog_ready(self, catalog_value: object) -> None:
         catalog = cast("SessionCatalog", catalog_value)
         self._catalog_entries = catalog.entries
+        self._catalog_parent = catalog.parent_directory
         self.session_table.setRowCount(len(catalog.entries))
         for row, entry in enumerate(catalog.entries):
             summary = entry.summary
@@ -2052,11 +2279,14 @@ class LabDAQMainWindow(QMainWindow):
                 )
         if catalog.entries:
             self.session_table.selectRow(0)
+        self._render_session_details()
 
     def _render_session_details(self) -> None:
+        self._update_discard_button()
         row = self.session_table.currentRow()
         if row < 0 or row >= len(self._catalog_entries):
             self.session_review_button.setEnabled(False)
+            self.session_details.clear()
             return
         entry = self._catalog_entries[row]
         summary = entry.summary
@@ -2283,6 +2513,12 @@ class LabDAQMainWindow(QMainWindow):
         )
 
     def _configure_live_presentation(self, *, raw_diagnostic: bool) -> None:
+        for key in ("live-frame", "open-live-frame"):
+            self.runner.invalidate(key)
+        for plot in (self.raw_live_plot, self.conditioned_live_plot):
+            panel = _signal_plot_panel(plot)
+            if panel is not None:
+                panel.clear_series()
         self.conditioned_live_plot.setVisible(not raw_diagnostic)
         self.live_metrics_table.setVisible(not raw_diagnostic)
         if raw_diagnostic:
@@ -2317,6 +2553,9 @@ class LabDAQMainWindow(QMainWindow):
         self.conditioned_live_plot.setVisible(not open_mode and not self._active_raw_diagnostic)
         self.live_metrics_table.setVisible(not open_mode and not self._active_raw_diagnostic)
         self._update_readiness()
+
+    def _uses_base_profile(self) -> bool:
+        return self.presenter.profile_for_draft(self.draft) == self.presenter.services.profile
 
     def _request_open_monitor(self) -> None:
         if self.draft.normalized is None or self.presenter.services.open_acquisition is None:
@@ -2361,27 +2600,23 @@ class LabDAQMainWindow(QMainWindow):
 
     def _toggle_open_recording(self) -> None:
         status = self.presenter.open_acquisition_status()
-        if status is None:
+        if status is None or status.monitor_state.value != "monitoring":
+            return
+        if self._open_action_pending(
+            allow_recording_start=status.recording_state.value == "preparing"
+        ):
             return
         if status.recording_state.value == "inactive":
             destination = self.destination_edit.text().strip()
             if not destination:
-                destination = QFileDialog.getExistingDirectory(self, "Choose recording parent")
+                destination = self._choose_recording_parent("Choose recording folder")
                 if not destination:
                     return
-                self.destination_edit.setText(destination)
-            parent_directory = Path(destination)
-            self.runner.submit(
-                "open-record",
-                lambda: self.presenter.start_open_recording(parent_directory),
-                on_success=lambda value: self._render_open_status(
-                    cast("OpenAcquisitionStatus", value)
-                ),
-                on_failure=self._handle_failure,
-            )
+            self._start_open_recording(Path(destination), offer_replacement=True)
             return
         if status.recording_state.value in {"preparing", "recording"}:
             self._open_record_wait_submitted = True
+            visible_channels = self._visible_live_channels(include_conditioned=False)
 
             def stop_and_wait() -> object:
                 self.presenter.stop_open_recording()
@@ -2390,11 +2625,51 @@ class LabDAQMainWindow(QMainWindow):
             self.runner.submit(
                 "open-record-stop",
                 stop_and_wait,
-                on_success=self._open_recording_finalized,
+                on_success=lambda value: self._open_recording_finalized(
+                    value, visible_channels=visible_channels
+                ),
                 on_failure=self._handle_failure,
             )
 
-    def _open_recording_finalized(self, value: object) -> None:
+    def _choose_recording_parent(self, title: str) -> str:
+        destination = QFileDialog.getExistingDirectory(self, title)
+        if destination:
+            self._edit_field("storage.parent_directory", destination)
+        return destination
+
+    def _start_open_recording(self, parent: Path, *, offer_replacement: bool) -> None:
+        self.statusBar().showMessage(f"Starting recording in {parent}…")
+        self.runner.submit(
+            "open-record",
+            lambda: self.presenter.start_open_recording(parent),
+            on_success=self._open_recording_started,
+            on_failure=lambda error: self._open_recording_start_failed(
+                error, offer_replacement=offer_replacement
+            ),
+        )
+
+    def _open_recording_started(self, value: object) -> None:
+        status = cast("OpenAcquisitionStatus", value)
+        self._render_open_status(status)
+        if (
+            status.recording_state.value == "recording"
+            and status.recording_session_path is not None
+        ):
+            self._remember_path(status.recording_session_path.parent, browser=False)
+            self.statusBar().showMessage(f"Recording to {status.recording_session_path}", 10_000)
+
+    def _open_recording_start_failed(
+        self, error: BaseException, *, offer_replacement: bool
+    ) -> None:
+        self._handle_failure(error)
+        if offer_replacement and isinstance(error, InvalidSessionParentError):
+            status = self.presenter.open_acquisition_status()
+            if status is not None and status.monitor_state.value == "monitoring":
+                destination = self._choose_recording_parent("Choose an existing writable folder")
+                if destination:
+                    self._start_open_recording(Path(destination), offer_replacement=False)
+
+    def _open_recording_finalized(self, value: object, *, visible_channels: frozenset[str]) -> None:
         self._open_record_wait_submitted = False
         recorded = cast("RecordedSessionCompletion | None", value)
         status = self.presenter.open_acquisition_status()
@@ -2406,12 +2681,18 @@ class LabDAQMainWindow(QMainWindow):
                 f"Recording finalized at {recorded.session_path}; monitoring continues.",
                 10_000,
             )
+            self._review_finalized_recording(
+                recorded.session_path, visible_channels, show_review=False
+            )
         if self.browser_root.text().strip():
             self._scan_sessions()
 
     def _request_end_monitoring(self) -> None:
         if self.runner.busy("open-monitor-stop"):
             return
+        status = self.presenter.open_acquisition_status()
+        previous_recording = status.last_recording if status is not None else None
+        visible_channels = self._visible_live_channels(include_conditioned=False)
 
         def end_and_wait() -> object:
             self.presenter.end_monitoring()
@@ -2420,9 +2701,27 @@ class LabDAQMainWindow(QMainWindow):
         self.runner.submit(
             "open-monitor-stop",
             end_and_wait,
-            on_success=lambda value: self._render_open_status(cast("OpenAcquisitionStatus", value)),
+            on_success=lambda value: self._open_monitor_ended(
+                value, previous_recording=previous_recording, visible_channels=visible_channels
+            ),
             on_failure=self._handle_failure,
         )
+
+    def _open_monitor_ended(
+        self,
+        value: object,
+        *,
+        previous_recording: RecordedSessionCompletion | None,
+        visible_channels: frozenset[str],
+    ) -> None:
+        status = cast("OpenAcquisitionStatus", value)
+        self._render_open_status(status)
+        if status.last_recording is not None and status.last_recording != previous_recording:
+            self._review_finalized_recording(
+                status.last_recording.session_path, visible_channels, show_review=False
+            )
+            if self.browser_root.text().strip():
+                self._scan_sessions()
 
     def _render_open_status(self, status: OpenAcquisitionStatus) -> None:
         self._open_status = status
@@ -2453,14 +2752,19 @@ class LabDAQMainWindow(QMainWindow):
                     strict=True,
                 )
             )
-            + f" | requested {status.requested_sample_rate_hz or 0:g} Hz / "
-            f"actual {status.actual_sample_rate_hz or 0:g} Hz | "
+            + f" | requested {status.requested_sample_rate_hz or 0:.12g} Hz / "
+            f"actual {status.actual_sample_rate_hz or 0:.12g} Hz | "
             f"{active_path or 'no recording yet'}"
         )
         active = status.active
-        monitoring = status.monitor_state.value == "monitoring"
-        recording = status.recording_state.value in {"preparing", "recording"}
-        self.acquisition_mode.setEnabled(not active and not self._closing)
+        self.acquisition_mode.setEnabled(
+            self._uses_base_profile() and not active and not self._closing
+        )
+        self.profile_selector.setEnabled(
+            self.profile_selector.count() > 0
+            and not self._hardware_is_owned()
+            and not self._closing
+        )
         self.open_channel.setEnabled(not active and not self._closing)
         self.channel_table.setEnabled(not active and not self._closing)
         self.open_start_button.setEnabled(
@@ -2470,19 +2774,35 @@ class LabDAQMainWindow(QMainWindow):
             and self.presenter.services.open_acquisition is not None
             and not self._closing
         )
-        self.open_record_button.setText("Stop recording" if recording else "Record")
-        self.open_record_button.setEnabled(
-            monitoring
-            and status.recording_state.value in {"inactive", "preparing", "recording"}
-            and not self._closing
-        )
-        self.open_end_button.setEnabled(monitoring and not self._closing)
+        self._update_open_recording_controls()
         if (
             not active
             and self._hardware_refresh_pending
             and not self._hardware_refresh_timer.isActive()
         ):
             self._hardware_refresh_timer.start()
+
+    def _open_action_pending(self, *, allow_recording_start: bool) -> bool:
+        return any(
+            self.runner.busy(key)
+            for key in _OPEN_ACTIONS
+            if key != "open-record" or not allow_recording_start
+        )
+
+    def _update_open_recording_controls(self) -> None:
+        status = self._open_status
+        monitoring = status is not None and status.monitor_state.value == "monitoring"
+        state = status.recording_state.value if status is not None else "inactive"
+        available = (
+            monitoring
+            and not self._closing
+            and not self._open_action_pending(allow_recording_start=state == "preparing")
+        )
+        self.open_record_button.setText(
+            "Stop recording" if state in {"preparing", "recording"} else "Record"
+        )
+        self.open_record_button.setEnabled(available and state != "finalizing")
+        self.open_end_button.setEnabled(available)
 
     def _request_stop(self) -> None:
         if self.presenter.services.live is None or self.runner.busy("stop"):
@@ -2676,7 +2996,11 @@ class LabDAQMainWindow(QMainWindow):
             f"{summary.recorded.persisted_samples_per_channel} samples/channel.",
             15_000,
         )
-        self._load_review(summary.recorded.session_path, automatic=True)
+        self._review_finalized_recording(
+            summary.recorded.session_path,
+            self._visible_live_channels(include_conditioned=not self._active_raw_diagnostic),
+            show_review=True,
+        )
         if summary.recorded.fault is not None or (
             summary.recorded.acquisition_completion is not None
             and summary.recorded.acquisition_completion.fault is not None
@@ -2688,42 +3012,180 @@ class LabDAQMainWindow(QMainWindow):
         elif self._hardware_refresh_pending:
             self._hardware_refresh_timer.start()
 
+    def _discard_candidate(self) -> SessionCatalogEntry | None:
+        rows = self.session_table.selectionModel().selectedRows()
+        catalog = self.presenter.services.catalog
+        if (
+            self._closing
+            or catalog is None
+            or not catalog.can_discard
+            or self._catalog_parent != Path(self.browser_root.text()).absolute()
+            or len(rows) != 1
+            or any(self.runner.busy(key) for key in _SESSION_DISCARD_BLOCKERS)
+        ):
+            return None
+        entry = self._catalog_entries[rows[0].row()]
+        return entry if entry.discardable else None
+
+    def _update_discard_button(self) -> None:
+        self.session_discard_button.setEnabled(self._discard_candidate() is not None)
+
+    def _discard_selected_session(self) -> None:
+        entry = self._discard_candidate()
+        if entry is None or entry.summary is None or self._catalog_parent is None:
+            return
+        parent = self._catalog_parent
+        dialog = QMessageBox(QMessageBox.Icon.Warning, "Discard recorded session", "", parent=self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(
+            f"Permanently delete the session “{entry.summary.experiment_name}”?\n\n"
+            f"{entry.session_path}\n\n"
+            "This deletes the raw data, session metadata, and exports and plots in this folder."
+        )
+        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        delete = dialog.addButton("Delete session", QMessageBox.ButtonRole.DestructiveRole)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        if dialog.clickedButton() is not delete or self._discard_candidate() is not entry:
+            return
+
+        path = entry.session_path
+        self._discarding_path = path.absolute()
+        self.runner.submit(
+            "session-discard",
+            lambda: self.presenter.discard_session(parent, entry),
+            on_success=lambda _value: self._session_discarded(path),
+            on_failure=lambda error: self._session_discard_failed(path, error),
+        )
+
+    def _session_discarded(self, path: Path) -> None:
+        self._discarding_path = None
+        self._clear_discarded_review(path)
+        self._scan_sessions()
+        self.statusBar().showMessage(f"Session deleted: {path.name}", 10_000)
+
+    def _session_discard_failed(self, path: Path, error: BaseException) -> None:
+        self._discarding_path = None
+        if (
+            isinstance(error, LabDAQError)
+            and error.code == "DAQ.STORAGE.SESSION_DISCARD_INCOMPLETE"
+        ):
+            self._clear_discarded_review(path)
+        self._scan_sessions()
+        self._handle_failure(error)
+
+    def _clear_discarded_review(self, path: Path) -> None:
+        handoff = self._recording_plot_visibility
+        if handoff is not None and handoff[0].absolute() == path.absolute():
+            self._recording_plot_visibility = None
+        if self._review_path != path.absolute():
+            return
+        self._review = None
+        self._review_path = None
+        self._transient_result = None
+        self.review_channels.clear()
+        self.review_events.clear()
+        self.review_artifacts.clear()
+        self.review_detected_events.setRowCount(0)
+        self.review_extrema_table.setRowCount(0)
+        self.review_channel_notice.clear()
+        self.review_start_seconds.clear()
+        self.review_stop_seconds.clear()
+        self.review_detection_status.setText("No waveform events detected")
+        self.review_plot_metadata.setText("No review plot generated")
+        for plot in (self.review_plot, self.review_fft_plot, self.review_psd_plot):
+            panel = _signal_plot_panel(plot)
+            if panel is not None:
+                panel.clear_selection_range()
+                panel.clear_series()
+        for button in (
+            self.review_plot_button,
+            self.review_analyze_button,
+            self.review_detect_button,
+            self.export_csv_button,
+            self.export_png_button,
+            self.export_svg_button,
+            self.export_tdms_button,
+        ):
+            button.setEnabled(False)
+
     def _review_selected_session(self) -> None:
         row = self.session_table.currentRow()
         if row < 0 or row >= len(self._catalog_entries):
             return
         entry = self._catalog_entries[row]
         if entry.summary is not None:
-            self._load_review(entry.session_path, automatic=False)
+            self._load_review(entry.session_path, show_review=False)
 
-    def _load_review(self, path: Path, *, automatic: bool) -> None:
-        if self.presenter.services.review is None:
+    def _visible_live_channels(self, *, include_conditioned: bool) -> frozenset[str]:
+        plots = (
+            (self.raw_live_plot, self.conditioned_live_plot)
+            if include_conditioned
+            else (self.raw_live_plot,)
+        )
+        return frozenset(
+            channel_id
+            for plot in plots
+            if (panel := _signal_plot_panel(plot)) is not None
+            for channel_id in panel.visible_channel_ids
+        )
+
+    def _review_finalized_recording(
+        self, path: Path, visible_channels: frozenset[str], *, show_review: bool
+    ) -> None:
+        self._recording_plot_visibility = (path, visible_channels)
+        self._load_review(path, show_review=show_review)
+
+    def _load_review(self, path: Path, *, show_review: bool) -> None:
+        if self.presenter.services.review is None or self._discarding_path == path.absolute():
             return
-        if automatic:
+        if show_review:
             self.navigation.setCurrentRow(3)
+        handoff = self._recording_plot_visibility
+        visible_channels = (
+            handoff[1]
+            if handoff is not None and path.absolute() == handoff[0].absolute()
+            else frozenset()
+        )
         self.runner.submit(
             "review",
             lambda: self.presenter.load_session_review(path),
-            on_success=lambda value: self._review_ready(value, automatic=automatic),
+            on_success=lambda value: self._review_ready(value, visible_channels=visible_channels),
             on_failure=self._handle_failure,
         )
 
-    def _review_ready(self, value: object, *, automatic: bool = False) -> None:
+    def _review_ready(
+        self, value: object, *, visible_channels: frozenset[str] = frozenset()
+    ) -> None:
         review = cast("SessionReviewSnapshot", value)
         self._review = review
         self._review_path = review.summary.session_path
+        for key in (
+            "review-plot",
+            "review-time",
+            "review-fft",
+            "review-psd",
+            "review-extrema",
+            "review-detect",
+        ):
+            self.runner.invalidate(key)
         self._transient_result = None
         self.review_detected_events.setRowCount(0)
         self.review_extrema_table.setRowCount(0)
         self.review_detection_status.setText("No waveform events detected")
         self.review_start_seconds.clear()
         self.review_stop_seconds.clear()
-        review_plot_panel = _signal_plot_panel(self.review_plot)
-        if review_plot_panel is not None:
-            review_plot_panel.clear_selection_range()
+        for plot in (self.review_plot, self.review_fft_plot, self.review_psd_plot):
+            panel = _signal_plot_panel(plot)
+            if panel is not None:
+                panel.clear_selection_range()
+                panel.clear_series()
         raw_diagnostic = review.summary.session_type.value == "raw-diagnostic"
         raw_stage_index = self.review_signal_stage.findData(SignalStage.RAW.value)
         self.review_signal_stage.setCurrentIndex(raw_stage_index)
+        raw_index = self.review_representation.findData(PlotRepresentation.RAW_TIME.value)
+        self.review_representation.setCurrentIndex(raw_index)
         self.review_signal_stage.setEnabled(not raw_diagnostic)
         self.review_analysis_tabs.setTabEnabled(0, True)
         self.review_analysis_tabs.setTabEnabled(1, True)
@@ -2736,8 +3198,6 @@ class LabDAQMainWindow(QMainWindow):
             model = cast("QStandardItemModel", self.review_representation.model())
             model.item(index).setEnabled(not raw_diagnostic)
         if raw_diagnostic:
-            raw_index = self.review_representation.findData(PlotRepresentation.RAW_TIME.value)
-            self.review_representation.setCurrentIndex(raw_index)
             set_field_notice(
                 self.review_representation,
                 "RAW DIAGNOSTIC: time history, FFT, and PSD use raw voltage only.",
@@ -2768,6 +3228,28 @@ class LabDAQMainWindow(QMainWindow):
             )
             or "No persisted events."
         )
+        self._render_review_artifacts(review)
+        for button in (
+            self.review_plot_button,
+            self.review_analyze_button,
+            self.review_detect_button,
+            self.export_csv_button,
+            self.export_png_button,
+            self.export_svg_button,
+        ):
+            button.setEnabled(True)
+        self.export_tdms_button.setEnabled(self.presenter.services.raw_export is not None)
+        if (
+            review.summary.raw_data_available
+            and review.summary.persisted_samples_per_channel > 0
+            and self.review_channels.count() > 0
+        ):
+            self._request_review_plot(visible_channels=visible_channels)
+        else:
+            self.review_plot_metadata.setText("No persisted raw samples are available to plot.")
+
+    def _render_review_artifacts(self, review: SessionReviewSnapshot) -> None:
+        raw_diagnostic = review.summary.session_type.value == "raw-diagnostic"
         artifact_lines = [
             f"Session {review.summary.session_id}",
             f"Path: {review.summary.session_path}",
@@ -2821,32 +3303,6 @@ class LabDAQMainWindow(QMainWindow):
             for entry in review.export_history
         )
         self.review_artifacts.setPlainText("\n".join(artifact_lines))
-        for button in (
-            self.review_plot_button,
-            self.review_analyze_button,
-            self.review_detect_button,
-            self.export_csv_button,
-            self.export_png_button,
-            self.export_svg_button,
-        ):
-            button.setEnabled(True)
-        self.export_tdms_button.setEnabled(self.presenter.services.raw_export is not None)
-        if automatic:
-            raw_index = self.review_representation.findData(PlotRepresentation.RAW_TIME.value)
-            self.review_representation.setCurrentIndex(raw_index)
-            self.review_signal_stage.setCurrentIndex(raw_stage_index)
-            self.review_start_seconds.clear()
-            self.review_stop_seconds.clear()
-            if (
-                review.summary.raw_data_available
-                and review.summary.persisted_samples_per_channel > 0
-                and self.review_channels.count() > 0
-            ):
-                self._request_review_plot()
-            else:
-                self.review_plot_metadata.setText(
-                    "No persisted raw samples are available for automatic plotting."
-                )
 
     def _selected_review_channels(
         self, representation: PlotRepresentation | None = None
@@ -2929,7 +3385,7 @@ class LabDAQMainWindow(QMainWindow):
             )
         for plot in (self.review_fft_plot, self.review_psd_plot):
             panel = _signal_plot_panel(plot)
-            if panel is not None:
+            if panel is not None and panel.channels.count():
                 panel.coordinate_label.setText("Results are stale; analyze the selection again.")
                 set_field_notice(
                     panel.coordinate_label,
@@ -2973,7 +3429,11 @@ class LabDAQMainWindow(QMainWindow):
         )
 
     def _request_transient_detection(self) -> None:
-        if self._review_path is None or self.runner.busy("review-detect"):
+        if (
+            self._review_path is None
+            or self._review_path == self._discarding_path
+            or self.runner.busy("review-detect")
+        ):
             return
         channels = self._selected_review_channels(self._review_time_representation())
         if not channels:
@@ -3059,7 +3519,7 @@ class LabDAQMainWindow(QMainWindow):
         self._mark_review_results_stale(detection=False)
 
     def _request_review_analysis(self) -> None:
-        if self._review_path is None:
+        if self._review_path is None or self._review_path == self._discarding_path:
             return
         channels = self._selected_review_channels(PlotRepresentation.FFT_AMPLITUDE)
         if not channels:
@@ -3070,6 +3530,7 @@ class LabDAQMainWindow(QMainWindow):
         except ValueError as error:
             self._handle_failure(error)
             return
+        self.runner.invalidate("review-plot")
         path = self._review_path
         stage = self._review_stage()
         self._review_analysis_cancel.clear()
@@ -3210,8 +3671,12 @@ class LabDAQMainWindow(QMainWindow):
                 )
         self._handle_failure(error)
 
-    def _request_review_plot(self) -> None:
-        if self._review_path is None or self.runner.busy("review-plot"):
+    def _request_review_plot(self, *, visible_channels: frozenset[str] | None = None) -> None:
+        if (
+            self._review_path is None
+            or self._review_path == self._discarding_path
+            or self.runner.busy("review-plot")
+        ):
             return
         representation = PlotRepresentation(str(self.review_representation.currentData()))
         channels = self._selected_review_channels(representation)
@@ -3223,6 +3688,12 @@ class LabDAQMainWindow(QMainWindow):
         except ValueError as error:
             self._handle_failure(error)
             return
+        if representation in {
+            PlotRepresentation.RAW_TIME,
+            PlotRepresentation.CALIBRATED_TIME,
+            PlotRepresentation.FILTERED_TIME,
+        }:
+            self.runner.invalidate("review-time")
         path = self._review_path
         stage = self._review_stage()
         self.review_plot_metadata.setText("Loading review plot from the saved raw session...")
@@ -3244,7 +3715,9 @@ class LabDAQMainWindow(QMainWindow):
         self.runner.submit(
             "review-plot",
             build,
-            on_success=self._review_plot_ready,
+            on_success=lambda value: self._review_plot_ready(
+                value, visible_channels=visible_channels
+            ),
             on_failure=lambda error: self._review_plot_failed(error, representation=representation),
         )
 
@@ -3259,7 +3732,9 @@ class LabDAQMainWindow(QMainWindow):
             error,
         )
 
-    def _review_plot_ready(self, value: object) -> None:
+    def _review_plot_ready(
+        self, value: object, *, visible_channels: frozenset[str] | None = None
+    ) -> None:
         bundle = cast("PlotBundle", value)
         target = self.review_plot
         if bundle.representation is PlotRepresentation.FFT_AMPLITUDE:
@@ -3268,8 +3743,7 @@ class LabDAQMainWindow(QMainWindow):
             target = self.review_psd_plot
         target_panel = _signal_plot_panel(target)
         if target_panel is not None:
-            target_panel.set_plot_bundle(bundle)
-            target_panel.coordinate_label.setText("Move over a plot to inspect coordinates")
+            target_panel.set_plot_bundle(bundle, visible_channel_ids=visible_channels)
             set_field_notice(target_panel.coordinate_label, None)
         selected_range = bundle.series[0].source_range
         if (
@@ -3304,7 +3778,11 @@ class LabDAQMainWindow(QMainWindow):
         )
 
     def _request_export(self, output_format: ExportFormat) -> None:
-        if self._review_path is None or self.runner.busy("export"):
+        if (
+            self._review_path is None
+            or self._review_path == self._discarding_path
+            or self.runner.busy("export")
+        ):
             return
         representation = PlotRepresentation(str(self.review_representation.currentData()))
         channels = self._selected_review_channels(representation)
@@ -3353,6 +3831,7 @@ class LabDAQMainWindow(QMainWindow):
     def _request_tdms_export(self) -> None:
         if (
             self._review_path is None
+            or self._review_path == self._discarding_path
             or self.runner.busy("export")
             or self.presenter.services.raw_export is None
         ):
@@ -3394,14 +3873,28 @@ class LabDAQMainWindow(QMainWindow):
     def _export_ready(self, value: object) -> None:
         state = cast("ExportManifest", value).final_state
         self.statusBar().showMessage(f"Export job {state.value}; artifact history refreshed.")
-        if self._review_path is not None:
-            self._load_review(self._review_path, automatic=False)
+        self._refresh_review_artifacts()
 
     def _tdms_export_ready(self, value: object) -> None:
         output_path = getattr(value, "output_path", None)
         self.statusBar().showMessage(f"TDMS interoperability export completed: {output_path}")
-        if self._review_path is not None:
-            self._load_review(self._review_path, automatic=False)
+        self._refresh_review_artifacts()
+
+    def _refresh_review_artifacts(self) -> None:
+        path = self._review_path
+        if path is not None:
+            self.runner.submit(
+                "review-artifacts",
+                lambda: self.presenter.load_session_review(path),
+                on_success=self._review_artifacts_ready,
+                on_failure=self._handle_failure,
+            )
+
+    def _review_artifacts_ready(self, value: object) -> None:
+        review = cast("SessionReviewSnapshot", value)
+        if review.summary.session_path == self._review_path:
+            self._review = review
+            self._render_review_artifacts(review)
 
     def _show_run_fault(self, summary: OperatorRunSummary) -> None:
         fault: SessionFaultSummary | AcquisitionFaultSummary | None = summary.recorded.fault

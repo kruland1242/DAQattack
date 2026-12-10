@@ -435,6 +435,8 @@ Provide a session browser that can:
 - Display channel and hardware provenance.
 - Display the baseline processing-recipe version.
 - Display qualification provenance when present.
+- Discard one selected, finalized session after explicit confirmation that
+  identifies the recording and its folder.
 
 Suggested catalog columns:
 

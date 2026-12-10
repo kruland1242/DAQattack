@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from labdaq._context import freeze_mapping
 from labdaq.application.processing_service import CalibrationResolutionService
+from labdaq.domain.enums import TerminalConfiguration, TriggerMode
+from labdaq.domain.models import DeviceConfig, HardwareProfile, ModuleConfig, PhysicalChannelRef
 from labdaq.domain.naming import make_slug
 from labdaq.domain.timing import rates_equivalent, samples_for_interval
 from labdaq.domain.validation import validate_experiment_config
@@ -18,8 +20,9 @@ from labdaq.errors import ConfigurationValidationError, ErrorSeverity, Processin
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from labdaq.domain.models import ExperimentConfig, HardwareProfile
+    from labdaq.domain.models import ExperimentConfig
     from labdaq.ports.configuration import ConfigurationDocumentPort
+    from labdaq.ports.daq import DaqDeviceDescriptor
 
 _PATH_PART = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d+)\])?")
 _ALIASES = {
@@ -59,6 +62,64 @@ _LOW_RATE_RECIPE = ("baseline-low-rate", "v1")
 def recipe_for_sample_rate(sample_rate_hz: float) -> tuple[str, str]:
     """Return the bundled causal recipe compatible with an NI-9239 rate."""
     return _BASELINE_RECIPE if sample_rate_hz >= 25_000.0 else _LOW_RATE_RECIPE
+
+
+def onboard_voltage_profile(device: DaqDeviceDescriptor) -> HardwareProfile | None:
+    """Build a raw profile from the backend's supported onboard input bank."""
+    bank = next((module for module in device.modules if module.reported_slot is None), None)
+    if (
+        bank is None
+        or device.simulated
+        or not bank.simultaneous_sampling
+        or "voltage" not in bank.supported_measurement_quantities
+        or "differential" not in bank.supported_terminal_configurations
+        or not bank.supported_sample_rates_hz
+        or bank.input_range_v[0] >= bank.input_range_v[1]
+    ):
+        return None
+    module_id = "voltage-module"
+    indices = sorted(
+        {
+            int(match[1])
+            for name in bank.available_channels
+            if (match := re.fullmatch(r"ai(\d+)", name.rsplit("/", 1)[-1]))
+        }
+    )
+    if not indices:
+        return None
+    return HardwareProfile(
+        schema_version=1,
+        hardware_profile_id=f"{make_slug(device.model)}-raw-voltage",
+        profile_revision=1,
+        devices=(
+            DeviceConfig(
+                "daq-device",
+                device.vendor,
+                device.model,
+                "standalone-daq",
+                True,
+                expected_serial_number=device.serial_number,
+                alias=device.alias,
+            ),
+        ),
+        modules=(
+            ModuleConfig(
+                module_id, "daq-device", bank.vendor, bank.model, 0, True, max(indices) + 1
+            ),
+        ),
+        supported_physical_channels=tuple(
+            PhysicalChannelRef(module_id, index, TerminalConfiguration.DIFFERENTIAL)
+            for index in indices
+        ),
+        required_terminal_configuration=TerminalConfiguration.DIFFERENTIAL,
+        input_min_v=bank.input_range_v[0],
+        input_max_v=bank.input_range_v[1],
+        application_supported_sample_rates_hz=bank.supported_sample_rates_hz,
+        supported_trigger_modes=(TriggerMode.IMMEDIATE,),
+        minimum_channel_count=1,
+        maximum_channel_count=len(indices),
+        sample_rate_range_hz=bank.sample_rate_range_hz,
+    )
 
 
 def field_affects_hardware_validation(field_path: str) -> bool:
@@ -123,6 +184,7 @@ class ConfigurationDraftSnapshot:
     calibration_statuses: tuple[ChannelCalibrationStatus, ...]
     active_recipe_id: str
     active_recipe_version: str
+    profile: HardwareProfile | None = None
 
     @property
     def valid(self) -> bool:
@@ -149,6 +211,7 @@ class ConfigurationWorkspaceService:
         self._template_id: str | None = None
         self._revision = 0
         self._normalizations: tuple[ConfigurationNormalization, ...] = ()
+        self._raw_profile_drafts: dict[HardwareProfile, dict[str, object]] = {}
 
     @property
     def profile(self) -> HardwareProfile:
@@ -161,6 +224,7 @@ class ConfigurationWorkspaceService:
         profile: HardwareProfile,
         template_id: str,
     ) -> ConfigurationDraftSnapshot:
+        self._raw_profile_drafts.clear()
         self._profile = profile
         self._template_id = template_id
         self._raw = deepcopy(dict(self._documents.load_bundled_experiment_template(template_id)))
@@ -170,9 +234,59 @@ class ConfigurationWorkspaceService:
         return self.snapshot()
 
     def load(self, profile: HardwareProfile, path: Path) -> ConfigurationDraftSnapshot:
+        self._raw_profile_drafts.clear()
         self._profile = profile
         self._template_id = None
         self._raw = deepcopy(dict(self._documents.load_experiment_draft(path)))
+        self._select_recipe_for_raw_rate()
+        self._revision += 1
+        self._normalizations = ()
+        return self.snapshot()
+
+    def select_raw_profile(self, profile: HardwareProfile) -> ConfigurationDraftSnapshot:
+        """Switch inputs while keeping session fields and this launch's per-device edits."""
+        if self._template_id not in {"raw-voltage-v1", "raw-voltage-v2"}:
+            raise ValueError("Automatic hardware selection requires a raw-voltage template")
+        session = self._raw["session"]
+        self._raw_profile_drafts[self.profile] = self._raw
+        draft = self._raw_profile_drafts.pop(profile, None)
+        if draft is None:
+            draft = deepcopy(
+                dict(self._documents.load_bundled_experiment_template(self._template_id))
+            )
+            template_channels = cast("list[dict[str, object]]", draft["channels"])
+            draft["channels"] = [
+                {
+                    **template_channels[0],
+                    "channel_id": f"ai{channel.channel_index}",
+                    "logical_name": f"ai{channel.channel_index}",
+                    "physical_channel": {
+                        "module_id": channel.module_id,
+                        "channel_index": channel.channel_index,
+                        "terminal_configuration": channel.terminal_configuration.value,
+                    },
+                    "channel_order": order,
+                    "requested_input_min": profile.input_min_v,
+                    "requested_input_max": profile.input_max_v,
+                }
+                for order, channel in enumerate(profile.supported_physical_channels)
+            ]
+            draft["hardware_profile_id"] = profile.hardware_profile_id
+            draft["compatible_profile_revision"] = profile.profile_revision
+            _assign_path(draft, "acquisition.channel_ids", list(_enabled_channel_ids(draft)))
+            if profile.sample_rate_range_hz is not None:
+                _assign_path(draft, "acquisition.sampling_mode", "continuous")
+                _assign_path(draft, "acquisition.requested_duration_seconds", None)
+            self._raw = draft
+            self._profile = profile
+            self._raw["session"] = session
+            default_rate = 50_000.0
+            if not profile.accepts_sample_rate(default_rate):
+                default_rate = profile.application_supported_sample_rates_hz[0]
+            return self.update_sample_rate(default_rate)
+        self._raw = draft
+        self._raw["session"] = session
+        self._profile = profile
         self._select_recipe_for_raw_rate()
         self._revision += 1
         self._normalizations = ()
@@ -184,7 +298,11 @@ class ConfigurationWorkspaceService:
         wire_path = _ALIASES.get(field_path, field_path)
         if wire_path == "acquisition.sample_rate_hz":
             if not isinstance(value, bool) and isinstance(value, (int, float)):
-                return self.update_sample_rate(float(value))
+                rate = float(value)
+                if self.profile.sample_rate_range_hz is None or self.profile.accepts_sample_rate(
+                    rate
+                ):
+                    return self.update_sample_rate(rate)
         root = wire_path.split(".", 1)[0].split("[", 1)[0]
         if root not in _ALLOWED_ROOTS:
             raise ValueError(f"Unsupported configuration field path: {field_path}")
@@ -224,20 +342,15 @@ class ConfigurationWorkspaceService:
         """Atomically select rate, the default 100 ms batch, and its recipe."""
         if not self._raw:
             raise RuntimeError("A configuration draft has not been created")
-        selected_rate = next(
-            (
-                allowed
-                for allowed in self.profile.application_supported_sample_rates_hz
-                if rates_equivalent(sample_rate_hz, allowed)
-            ),
-            None,
-        )
+        selected_rate = self._canonical_sample_rate(sample_rate_hz)
         if selected_rate is None:
-            raise ValueError(
-                f"{sample_rate_hz:g} Hz is not an allowed rate for profile revision "
-                f"{self.profile.profile_revision}"
-            )
-        samples_per_channel = samples_for_interval(selected_rate)
+            if self.profile.sample_rate_range_hz is None:
+                raise ValueError(
+                    f"{sample_rate_hz:g} Hz is not an allowed rate for profile revision "
+                    f"{self.profile.profile_revision}"
+                )
+            raise ValueError(self.profile.sample_rate_requirement())
+        samples_per_channel = 1 if selected_rate < 10.0 else samples_for_interval(selected_rate)
         recipe_id, recipe_version = recipe_for_sample_rate(selected_rate)
         _assign_path(self._raw, "acquisition.sample_rate_hz", selected_rate)
         _assign_path(
@@ -253,7 +366,7 @@ class ConfigurationWorkspaceService:
             ConfigurationNormalization(
                 "acquisition.chunk_size",
                 samples_per_channel,
-                "Samples/read/channel was reset to the 100 ms default for the selected rate.",
+                "Samples/read/channel was set to the closest 100 ms batch, at least one sample.",
             ),
             ConfigurationNormalization(
                 "processing.recipe",
@@ -262,6 +375,18 @@ class ConfigurationWorkspaceService:
             ),
         )
         return self.snapshot()
+
+    def _canonical_sample_rate(self, rate_hz: float) -> float | None:
+        if self.profile.sample_rate_range_hz is not None:
+            return rate_hz if self.profile.accepts_sample_rate(rate_hz) else None
+        return next(
+            (
+                allowed
+                for allowed in self.profile.application_supported_sample_rates_hz
+                if rates_equivalent(rate_hz, allowed)
+            ),
+            None,
+        )
 
     def _select_recipe_for_raw_rate(self) -> None:
         acquisition = self._raw.get("acquisition")
@@ -363,6 +488,7 @@ class ConfigurationWorkspaceService:
             calibration_statuses=calibration_statuses,
             active_recipe_id=self._active_recipe_id,
             active_recipe_version=self._active_recipe_version,
+            profile=self._profile,
         )
 
 

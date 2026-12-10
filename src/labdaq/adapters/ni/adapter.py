@@ -275,6 +275,9 @@ class NIDaqmxAdapter:
         self._clear_runtime()
         task: NiTask | None = None
         operation = "configure"
+        module = self._selected_module
+        rate_range = _sample_rate_range(module)
+        requested_rate = experiment.acquisition.sample_rate_hz
         try:
             task = self._driver.create_task()
             channels = _ordered_channels(experiment)
@@ -297,7 +300,7 @@ class NIDaqmxAdapter:
                 else experiment.acquisition.chunk_config.samples_per_channel
             )
             task.configure_timing(
-                experiment.acquisition.sample_rate_hz,
+                requested_rate,
                 experiment.acquisition.sampling_mode.value,
                 timing_target,
             )
@@ -306,9 +309,10 @@ class NIDaqmxAdapter:
             effective_ranges = task.effective_input_ranges()
             _check_range_count(effective_ranges, len(channels))
             _check_rate(
-                experiment.acquisition.sample_rate_hz,
+                requested_rate,
                 actual_rate,
                 self._rate_tolerance_hz,
+                rate_range,
             )
         except Exception as cause:
             cleanup_errors = _release_task(task, stop_first=False)
@@ -327,11 +331,10 @@ class NIDaqmxAdapter:
                 "DAQ.HARDWARE.RATE_COERCED",
                 ErrorSeverity.WARNING,
                 "configure",
-                "NI-DAQmx selected a sample rate within the configured tolerance.",
+                "NI-DAQmx adjusted the requested rate to a supported clock period.",
                 {
                     "requested_sample_rate_hz": experiment.acquisition.sample_rate_hz,
                     "actual_sample_rate_hz": actual_rate,
-                    "tolerance_hz": self._rate_tolerance_hz,
                 },
             )
             warnings = (*driver_warnings, warning)
@@ -723,11 +726,30 @@ class NIDaqmxAdapter:
         )
 
     def _module_descriptor(self, module: NiModuleSnapshot) -> DaqModuleDescriptor:
+        model = _canonical_model(module.product_type)
+        maximum_rate = module.maximum_sample_rate_hz
+        rates: tuple[float, ...] = ()
+        if maximum_rate > 0:
+            rates = (
+                divided_sample_rates_hz(maximum_rate, 31) if model == "NI-9239" else (maximum_rate,)
+            )
+        rate_range = _sample_rate_range(module)
+        if rate_range is not None:
+            rates = tuple(
+                sorted(
+                    {
+                        rate
+                        for rate in (*rate_range, 50_000.0, 25_000.0, 10_000.0, 5_000.0)
+                        if rate_range[0] <= rate <= rate_range[1]
+                    },
+                    reverse=True,
+                )
+            )
         return DaqModuleDescriptor(
             module_id=_module_id(module),
             parent_device_id=_device_id_by_alias(self._system, module.chassis_alias),
             vendor="National Instruments",
-            model=_canonical_model(module.product_type),
+            model=model,
             slot=module.reported_slot - 1,
             serial_number=module.serial_number,
             available_channels=module.physical_channels,
@@ -735,14 +757,11 @@ class NIDaqmxAdapter:
             supported_measurement_quantities=module.measurement_quantities,
             supported_terminal_configurations=module.terminal_configurations,
             input_range_v=module.input_range_v,
-            supported_sample_rates_hz=(
-                divided_sample_rates_hz(module.maximum_sample_rate_hz, 31)
-                if _canonical_model(module.product_type) == "NI-9239"
-                else (module.maximum_sample_rate_hz,)
-            ),
+            supported_sample_rates_hz=rates,
             reported_model=module.product_type,
-            reported_slot=module.reported_slot,
+            reported_slot=None if module.alias == module.chassis_alias else module.reported_slot,
             product_category=module.product_category,
+            sample_rate_range_hz=rate_range,
         )
 
     def _ensure_buffer(self, samples_per_channel: int) -> np.ndarray:
@@ -997,7 +1016,37 @@ def _release_task(task: NiTask | None, *, stop_first: bool) -> tuple[BaseExcepti
     return tuple(errors)
 
 
-def _check_rate(requested: float, actual: float, tolerance: float) -> None:
+def _sample_rate_range(module: NiModuleSnapshot) -> tuple[float, float] | None:
+    minimum = module.minimum_sample_rate_hz
+    maximum = module.maximum_sample_rate_hz
+    if (
+        module.product_type == "USB-6451"
+        and module.alias == module.chassis_alias
+        and "continuous" in module.sampling_modes
+        and minimum is not None
+        and math.isfinite(maximum)
+        and 0 < minimum <= maximum
+    ):
+        return minimum, maximum
+    return None
+
+
+def _check_rate(
+    requested: float,
+    actual: float,
+    tolerance: float,
+    rate_range: tuple[float, float] | None,
+) -> None:
+    if rate_range is not None:
+        if (
+            rate_range[0] <= actual <= rate_range[1]
+            and abs(1 / requested - 1 / actual) <= 10.000001e-9
+        ):
+            return
+        raise ValueError(
+            f"NI-DAQmx returned a rate outside the USB-6451 clock tolerance: "
+            f"requested={requested}, actual={actual}"
+        )
     if not rates_equivalent(requested, actual):
         raise ValueError(
             "NI-DAQmx coerced the sample rate to another discrete rate: "
@@ -1039,7 +1088,7 @@ def _topology_issues(
             if _serial_matches(device.serial_number, expected_device.expected_serial_number)
         ]
     if not model_matches:
-        issues.append(_mismatch("devices[0]", "Connect the expected cDAQ-9171 chassis."))
+        issues.append(_mismatch("devices[0]", f"Connect the expected {expected_device.model}."))
         return issues, None, None
     if len(model_matches) > 1:
         issues.append(
@@ -1067,7 +1116,9 @@ def _topology_issues(
             if _serial_matches(module.serial_number, expected_module.expected_serial_number)
         ]
     if not module_matches:
-        issues.append(_mismatch("modules[0]", "Install the expected NI-9239 module."))
+        issues.append(
+            _mismatch("modules[0]", f"Use the expected {expected_module.model} input bank.")
+        )
         return issues, device, None
     slot_matches = [
         module
@@ -1078,7 +1129,7 @@ def _topology_issues(
         issues.append(
             _mismatch(
                 "modules[0].logical_slot",
-                f"Install the NI-9239 in logical slot {expected_module.logical_slot}.",
+                f"Use {expected_module.model} in logical slot {expected_module.logical_slot}.",
             )
         )
         return issues, device, None
@@ -1142,14 +1193,24 @@ def _configuration_issues(
     if "differential" not in module.terminal_configurations:
         issues.append(_mismatch("required_terminal_configuration", "Use differential inputs."))
     rate = experiment.acquisition.sample_rate_hz
-    if (
-        rate not in profile.application_supported_sample_rates_hz
-        or rate > module.maximum_sample_rate_hz
+    live_range = _sample_rate_range(module)
+    if not profile.accepts_sample_rate(rate):
+        issues.append(_mismatch("acquisition.sample_rate_hz", profile.sample_rate_requirement()))
+    elif live_range is not None and not live_range[0] <= rate <= live_range[1]:
+        issues.append(
+            _mismatch(
+                "acquisition.sample_rate_hz",
+                f"Enter a rate from {live_range[0]!r} to {live_range[1]:,.15g} Hz.",
+            )
+        )
+    elif live_range is None and (
+        profile.sample_rate_range_hz is not None or rate > module.maximum_sample_rate_hz
     ):
         issues.append(
             _mismatch(
                 "acquisition.sample_rate_hz",
-                f"Use an application-supported rate no greater than {module.maximum_sample_rate_hz} Hz.",
+                f"Use a discrete hardware-profile rate no greater than "
+                f"{module.maximum_sample_rate_hz:g} Hz.",
             )
         )
     if experiment.acquisition.sampling_mode.value not in module.sampling_modes:

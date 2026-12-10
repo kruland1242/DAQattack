@@ -66,25 +66,49 @@ the target chassis.
 
 1. Launch the simulator or NI hardware shortcut, or choose a mode from a source
    checkout as shown above.
-   Use **Refresh hardware** to discover the supported device and channels.
-2. On **Experiment Setup**, enable one or more available voltage inputs in the
-   channel table. Check the physical channel identities, input range, sample
-   rate, and samples per read. Correct any field-level validation messages.
+   **Experiment Setup → Profile and hardware** automatically lists devices
+   and modules reported by the active backend. Open the dropdown to see their
+   models, DAQmx device names, and module slots. Use **Refresh hardware** after
+   connecting or disconnecting a device. Discovery works while acquisition
+   settings are incomplete.
+2. On **Experiment Setup**, choose a supported device and leave **Enabled**
+   checked for the voltage inputs you want to acquire. Check the physical
+   channel identities, input range, sample rate, and samples per read.
+   **Hide disabled channels** hides the unchecked rows. Clear the filter to
+   see those rows and enable channels again. The live plot's channel visibility
+   controls can also hide an enabled trace while its samples continue recording.
 3. On **Acquisition**, choose **Open monitoring and recording** and select
-   **Start monitoring**. Each selected channel appears as raw voltage against
-   sample-index-derived time. No session is created for monitoring alone.
-4. To save data, choose **Record**. If **Session destination** is empty, choose
-   an existing writable parent when prompted; otherwise the entered parent is
-   used. **Stop recording** closes the current segment while monitoring continues.
+   **Start monitoring**. Check channels in the plot's channel list to show
+   their raw voltage against sample-index-derived time. Traces start hidden.
+   No session is created for monitoring alone.
+4. To save data, choose **Record**. If **Session destination** is empty or
+   unavailable, the folder picker asks for an existing writable parent. The
+   recording starts in the selected folder. **Stop recording** closes the
+   current segment while monitoring continues.
    Repeat to save further segments.
 5. Choose **End monitoring** to finalize an active recording and release the
    DAQ task. An orderly application close also releases resources.
 
-The sample-rate dropdown reflects the active hardware profile. Revision 2
-contains 31 `50,000 / n` internal-clock rates. A rate change resets **Samples /
-read / channel** to the nearest 100 ms batch; a manual batch override remains
-independent until the next rate change. The software reports driver, device,
-channel, and configuration errors so they can be corrected.
+The rate control reflects the active hardware profile. For the NI-9239, profile
+revision 2 offers 31 `50,000 / n` internal-clock rates. For the USB-6451, type a
+rate in Hz and press **Enter**, or choose a preset. The dropdown includes the
+connected device's minimum and maximum. The USB-6451 reports approximately 0.023283
+Hz to 1,000,000 Hz per channel. DAQmx may adjust the rate to a clock period and
+LabDAQ shows the requested and actual rates separately. Recordings and plots use
+the actual rate. Changing rate resets **Samples / read / channel** to the closest
+100 ms batch, with at least one sample. Manual batch overrides last until the
+next rate change. At very low rates, a single sample can take several seconds.
+
+With the default NI raw setup, LabDAQ automatically loads a supported device's
+channel list. If both a supported cDAQ and a USB-6451 are connected, choose the
+device in the dropdown.
+The cDAQ-9171 with NI-9239 exposes four differential inputs. The USB-6451
+exposes the eight differential inputs reported by NI-DAQmx and offers raw
+monitoring and recording across the reported sample-rate range. Its single-ended
+inputs and timed qualification workflow are outside the USB-6451 profile.
+A **profile match** marks hardware that passed validation for the current
+settings. A custom launch profile or experiment file keeps its own channel
+definitions.
 
 **Hardware Tests** runs optional qualification away from the UI thread and
 retains its report and raw evidence. Qualification does not authorize or certify
@@ -137,16 +161,18 @@ In the timed workflow, **Stop** requests orderly stop. The engine accepts a safe
 recorder drains, source artifacts finalize, and DAQ cleanup completes before the
 run becomes terminal. The finalized session then opens automatically in the
 same disk-backed review used by the browser. When persisted raw samples are
-available, Review immediately plots all recorded channels over the complete run
-using the bounded M07 display decimation path. Completed, stopped, and recoverable
+available, Review prepares the full run for all recorded channels using the
+bounded M07 display decimation path. Channels visible in either live plot open
+visible in the Review time plot. Completed, stopped, and recoverable
 partial sessions use the same behavior; a zero-sample session retains its summary
 and diagnostics without attempting an empty plot.
 
 ### Open acquisition
 
 Choose **Open monitoring and recording**. **Start monitoring** starts one
-continuous DAQ task and retains every enabled channel in the bounded ten-second
-raw-voltage ring. The default viewport remains five seconds, and normal
+continuous DAQ task and retains every enabled channel in the raw-voltage ring.
+The ring holds up to ten seconds or 64 MiB, whichever is smaller. The default
+viewport is five seconds where the retained history permits it, and normal
 channel-visibility and raw-voltage scaling controls apply. The readings are raw
 volts, not calibrated or certified measurements.
 
@@ -164,6 +190,12 @@ monitoring** or an orderly GUI close first finalizes any active segment and then
 releases the hardware. Acquisition mode and channel scope are locked while
 monitoring. Open mode never displays conditioned plots or live metrics.
 
+**Stop recording** and **End monitoring** prepare the new recording in Review
+when they finalize a segment. The Review time plot spans the saved recording
+and shows the channels that were visible when you clicked Stop or End.
+Acquisition stays on screen so monitoring and repeated recordings are easy to
+continue. Open **Sessions / Review** to see the prepared plot.
+
 Changing acquisition settings or DAQ-facing channel fields schedules a serialized
 background hardware recheck; invalid settings remain blocked until corrected.
 **Refresh hardware** remains available, and launch performs fresh validation.
@@ -174,6 +206,13 @@ Choose a root and refresh to inspect immediate session candidates. Valid entries
 sort newest first; corrupt or unsupported entries remain visible without
 blocking other sessions. Select **Review selected** for full source verification,
 bounded structured events, diagnostics, and export-manifest history.
+
+To delete a finalized recording, select its row and click **Discard selected…**.
+Check the session name and folder in the confirmation dialog, then click
+**Delete session**. **Cancel** leaves the recording in place. Deletion is
+permanent and removes the entire session folder, including its raw data,
+metadata, and any plots or exports inside it. A session with a writer lock
+must be finalized or recovered before deletion.
 
 The review page uses draggable tiles for the session browser, plot workspace,
 and event/artifact diagnostics, with the plot receiving most of the initial
@@ -187,7 +226,8 @@ Structured events, Detected events, and Export history. Minimize frees the panel
 space and adds a named **Restore** button below the workspace. Scroll that bar
 horizontally if its buttons do not fit. Maximize fills the workspace with one panel;
 the page's analysis, detection, export, progress, and status controls stay available.
-The FFT, PSD, and Extrema tabs remain together.
+FFT / PSD / Extrema, Structured events, Detected events, and Export history
+start minimized. The FFT, PSD, and Extrema tabs remain together.
 
 Use the maximized panel's **Restore** control or **Escape** to return to the
 previous layout. Other minimized panels stay minimized. Minimizing a maximized
@@ -197,12 +237,16 @@ page and recorded-session changes, but reset on the next application launch.
 These controls preserve plot zoom, cursor selection, and results; background
 analysis and export continue while panels are hidden.
 
-Review always reopens the session through M05. It never uses the last live frame,
-rolling ring, widget metrics, or unsaved GUI state. Select channels and an
+Review loads waveform samples from the saved session through M05. Select channels and an
 optional relative-time range; blank bounds mean the verified extent. Ranges are
 resolved to deterministic half-open sample indices shared by all channels.
-Sessions opened manually from the browser wait for **Plot range** so the current
-selection remains an explicit operator request.
+**Review selected** automatically prepares the raw time plot over the entire
+verified recording. Check channels in the plot's own list to reveal the traces.
+Use **Plot range** to apply a narrower interval or another representation. The
+separate **Channels** panel controls which channels participate in plot requests,
+analysis, detection, and selected exports. The most recently finalized recording
+keeps its initial live-trace visibility when reopened from the browser in the
+same app run. Other sessions and the spectral plots start with traces hidden.
 
 Choose one explicit Raw, Calibrated, or Conditioned signal stage. The time waveform
 stays visible while FFT, PSD, and Extrema appear in analysis tabs. Drag the shaded

@@ -417,9 +417,11 @@ def create_desktop_presenter(
     try:
         from labdaq.adapters.session import create_session_store
 
+        store = create_session_store()
         catalog = SessionCatalogService(
             FileSystemSessionCatalogAdapter(),
-            create_session_store(),
+            store,
+            store,
         )
     except (ModuleNotFoundError, DependencyUnavailableError):
         catalog = None

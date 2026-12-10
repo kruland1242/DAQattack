@@ -51,6 +51,7 @@ class NiModuleSnapshot:
     input_range_v: tuple[float, float]
     maximum_sample_rate_hz: float
     sampling_modes: tuple[str, ...]
+    minimum_sample_rate_hz: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,21 +237,30 @@ class NidaqmxDriver:
         system = System.local()
         driver = system.driver_version
         devices = tuple(system.devices)
-        by_alias = {device.name: device for device in devices}
-        chassis: list[NiDeviceSnapshot] = []
+        modules_by_chassis = {
+            device.name: tuple(device.chassis_module_devices)
+            for device in devices
+            if _enum_name(device.product_category) == "COMPACT_DAQ_CHASSIS"
+        }
+        attached_modules = {
+            module.name for modules in modules_by_chassis.values() for module in modules
+        }
+        snapshots: list[NiDeviceSnapshot] = []
         for device in devices:
-            category = _enum_name(device.product_category)
-            if category != "COMPACT_DAQ_CHASSIS":
+            if device.name in attached_modules:
                 continue
+            model = str(device.product_type)
             modules = tuple(
-                _module_snapshot(by_alias[module.name], device.name)
-                for module in device.chassis_module_devices
+                _module_snapshot(module, device.name)
+                for module in modules_by_chassis.get(device.name, ())
             )
-            chassis.append(
+            if model == "USB-6451" and device.ai_simultaneous_sampling_supported:
+                modules = (_module_snapshot(device, device.name, onboard=True),)
+            snapshots.append(
                 NiDeviceSnapshot(
                     alias=device.name,
-                    product_type=str(device.product_type),
-                    product_category=category,
+                    product_type=model,
+                    product_category=_enum_name(device.product_category),
                     serial_number=_serial_number(device.serial_num),
                     simulated=bool(device.is_simulated),
                     modules=modules,
@@ -261,7 +271,7 @@ class NidaqmxDriver:
             driver_version=(
                 f"{driver.major_version}.{driver.minor_version}.{driver.update_version}"
             ),
-            devices=tuple(chassis),
+            devices=tuple(snapshots),
         )
 
     def create_task(self) -> NiTask:
@@ -278,8 +288,15 @@ class NidaqmxDriver:
         System.local().devices[alias].reset_device()
 
 
-def _module_snapshot(device: Any, chassis_alias: str) -> NiModuleSnapshot:
+def _module_snapshot(device: Any, chassis_alias: str, *, onboard: bool = False) -> NiModuleSnapshot:
     physical_channels = tuple(device.ai_physical_chans)
+    if onboard:
+        physical_channels = tuple(
+            channel
+            for channel in physical_channels
+            if any(_enum_name(mode) == "DIFF" for mode in channel.ai_term_cfgs)
+            and any(_enum_name(quantity) == "VOLTAGE" for quantity in channel.ai_meas_types)
+        )
     terminal_configurations = tuple(
         sorted(
             {
@@ -298,7 +315,11 @@ def _module_snapshot(device: Any, chassis_alias: str) -> NiModuleSnapshot:
             }
         )
     )
-    ranges = tuple(float(value) for value in device.ai_voltage_rngs)
+    ranges = (
+        tuple(float(value) for value in device.ai_voltage_rngs)
+        if "voltage" in measurement_quantities
+        else ()
+    )
     input_range = (min(ranges), max(ranges)) if ranges else (0.0, 0.0)
     return NiModuleSnapshot(
         alias=str(device.name),
@@ -307,13 +328,18 @@ def _module_snapshot(device: Any, chassis_alias: str) -> NiModuleSnapshot:
         serial_number=_serial_number(device.serial_num),
         simulated=bool(device.is_simulated),
         chassis_alias=chassis_alias,
-        reported_slot=int(device.compact_daq_slot_num),
+        reported_slot=1 if onboard else int(device.compact_daq_slot_num),
         physical_channels=tuple(channel.name for channel in physical_channels),
         measurement_quantities=measurement_quantities,
         terminal_configurations=terminal_configurations,
         input_range_v=input_range,
-        maximum_sample_rate_hz=float(device.ai_max_multi_chan_rate),
-        sampling_modes=tuple(_enum_name(mode).casefold() for mode in device.ai_samp_modes),
+        maximum_sample_rate_hz=float(device.ai_max_multi_chan_rate) if physical_channels else 0.0,
+        sampling_modes=(
+            tuple(_enum_name(mode).casefold() for mode in device.ai_samp_modes)
+            if physical_channels
+            else ()
+        ),
+        minimum_sample_rate_hz=float(device.ai_min_rate) if onboard and physical_channels else None,
     )
 
 

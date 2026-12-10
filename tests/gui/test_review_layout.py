@@ -27,6 +27,7 @@ PANEL_KEYS = (
     "detected_events",
     "exports",
 )
+INITIALLY_MINIMIZED = {"analysis", "events", "detected_events", "exports"}
 
 
 @pytest.fixture
@@ -51,7 +52,11 @@ def test_each_panel_minimizes_maximizes_and_restores(
     key: str,
 ) -> None:
     controller = window.review_layout
+    controller.reset()
     panel = controller.panels[key]
+    qtbot.waitUntil(
+        lambda: panel.minimize_button.width() > 0 and panel.minimize_button.height() > 0
+    )
     assert panel.isVisible()
     assert panel.minimize_button.accessibleName().startswith("Minimize ")
     parent = panel.parentWidget()
@@ -107,6 +112,7 @@ def test_maximized_transitions_preserve_minimized_panels_and_escape(
     qtbot: QtBot,
 ) -> None:
     controller = window.review_layout
+    controller.reset()
     controller.minimize("sessions")
     controller.toggle_maximize("analysis")
     qtbot.keyClick(controller.panels["analysis"].maximize_button, Qt.Key.Key_Escape)
@@ -130,6 +136,7 @@ def test_restore_keeps_user_proportions_after_resize_and_navigation(
     qtbot: QtBot,
 ) -> None:
     controller = window.review_layout
+    controller.reset()
     splitter = window.session_browser_splitter
     splitter.setSizes([1000, 700])
     before = splitter.sizes()
@@ -155,6 +162,10 @@ def test_layout_does_not_persist_to_preferences(
     window: LabDAQMainWindow,
     qtbot: QtBot,
 ) -> None:
+    assert window.review_layout.minimized == INITIALLY_MINIMIZED
+    for key, panel in window.review_layout.panels.items():
+        assert panel.isVisible() == (key not in INITIALLY_MINIMIZED)
+        assert window.review_layout.restore_buttons[key].isVisible() == (key in INITIALLY_MINIMIZED)
     preferences = window.presenter.services.preferences
     window.review_layout.minimize("plot")
     window.review_layout.toggle_maximize("analysis")
@@ -163,7 +174,10 @@ def test_layout_does_not_persist_to_preferences(
     qtbot.addWidget(reopened)
     reopened.show()
     reopened.navigation.setCurrentRow(3)
-    assert not reopened.review_layout.minimized
+    assert reopened.review_layout.minimized == INITIALLY_MINIMIZED
     assert reopened.review_layout.maximized is None
-    assert all(panel.isVisible() for panel in reopened.review_layout.panels.values())
+    assert all(
+        panel.isVisible() == (key not in INITIALLY_MINIMIZED)
+        for key, panel in reopened.review_layout.panels.items()
+    )
     reopened.close()

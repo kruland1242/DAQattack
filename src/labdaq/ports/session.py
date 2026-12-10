@@ -869,6 +869,10 @@ class SessionCatalogPort(Protocol):
     def discover_session_paths(self, parent: Path) -> tuple[Path, ...]: ...
 
 
+class SessionDiscardPort(Protocol):
+    def discard_session(self, parent: Path, path: Path, *, session_id: str) -> None: ...
+
+
 class SessionWriterPort(Protocol):
     @property
     def plan(self) -> SessionPlan: ...

@@ -55,3 +55,11 @@ supervised laboratory-hardware session was authorized or performed:
   folder chooser, and repeated launch/close checks.
 
 Simulator evidence must not be interpreted as any of the physical evidence above.
+
+## Confirmed session discard
+
+- The simulated Sessions / Review workflow verified that Cancel preserves the
+  selected recording, confirmation removes it, the loaded plot clears, and
+  neighboring sessions remain available.
+- The storage integration test verified that a writer lock, a mismatched
+  catalog root, and a mismatched session identity each prevent deletion.

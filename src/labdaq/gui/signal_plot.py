@@ -30,6 +30,9 @@ if TYPE_CHECKING:
     from labdaq.ports.operator import LivePlotFrame
     from labdaq.ports.plotting import PlotBundle
 
+_COORDINATE_HINT = "Move over a plot to inspect coordinates"
+_HIDDEN_TRACE_HINT = "Check a channel in this plot to show its trace"
+
 
 def axis_unit_groups(
     channels: Iterable[tuple[str, str]],
@@ -120,7 +123,7 @@ class SignalPlotPanel(QWidget):
         self.channel_plot_splitter.setStretchFactor(0, 1)
         self.channel_plot_splitter.setStretchFactor(1, 5)
         root.addWidget(self.channel_plot_splitter, 1)
-        self.coordinate_label = QLabel("Move over a plot to inspect coordinates")
+        self.coordinate_label = QLabel(_COORDINATE_HINT)
         root.addWidget(self.coordinate_label)
         for widget, help_id in (
             (self, "plot.panel"),
@@ -150,7 +153,9 @@ class SignalPlotPanel(QWidget):
             x_unit="s",
         )
 
-    def set_plot_bundle(self, bundle: PlotBundle) -> None:
+    def set_plot_bundle(
+        self, bundle: PlotBundle, *, visible_channel_ids: frozenset[str] | None = None
+    ) -> None:
         self._set_series(
             (
                 (
@@ -164,7 +169,9 @@ class SignalPlotPanel(QWidget):
             ),
             x_label=("Frequency" if bundle.series[0].x_unit == "Hz" else "Relative time"),
             x_unit=bundle.series[0].x_unit,
+            visible_channel_ids=visible_channel_ids,
         )
+        self._show_coordinate_hint()
 
     def clear_series(self) -> None:
         """Remove obsolete results when an analysis fails or has no eligible channels."""
@@ -207,7 +214,9 @@ class SignalPlotPanel(QWidget):
         *,
         x_label: str,
         x_unit: str,
+        visible_channel_ids: frozenset[str] | None = None,
     ) -> None:
+        previous_visibility = (bool(self._latest), bool(self._curves))
         incoming = tuple(series_values)
         incoming_labels = {
             channel_id: f"{name} [{unit}]" for channel_id, name, unit, _, _ in incoming
@@ -224,14 +233,21 @@ class SignalPlotPanel(QWidget):
             self.channels.item(index).data(Qt.ItemDataRole.UserRole)
             for index in range(self.channels.count())
         }
-        self.channels.blockSignals(True)
         for channel_id, name, _unit, _x, _y in incoming:
             if channel_id not in known:
                 item = QListWidgetItem(f"{name} [{_unit}]")
                 item.setData(Qt.ItemDataRole.UserRole, channel_id)
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(Qt.CheckState.Checked)
+                item.setCheckState(Qt.CheckState.Unchecked)
                 self.channels.addItem(item)
+        if visible_channel_ids is not None:
+            for index in range(self.channels.count()):
+                item = self.channels.item(index)
+                item.setCheckState(
+                    Qt.CheckState.Checked
+                    if item.data(Qt.ItemDataRole.UserRole) in visible_channel_ids
+                    else Qt.CheckState.Unchecked
+                )
         self.channels.blockSignals(False)
         self._latest = {channel_id: (x, y, unit, name) for channel_id, name, unit, x, y in incoming}
         self._x_label = x_label
@@ -244,8 +260,11 @@ class SignalPlotPanel(QWidget):
             if values is not None:
                 curve.setData(values[0], values[1])
         self._apply_ranges()
+        if previous_visibility != (bool(self._latest), bool(self._curves)):
+            self._show_coordinate_hint()
 
-    def _visible_ids(self) -> tuple[str, ...]:
+    @property
+    def visible_channel_ids(self) -> tuple[str, ...]:
         return tuple(
             str(item.data(Qt.ItemDataRole.UserRole))
             for index in range(self.channels.count())
@@ -254,7 +273,7 @@ class SignalPlotPanel(QWidget):
         )
 
     def _group_signature(self) -> tuple[object, ...]:
-        visible = self._visible_ids()
+        visible = self.visible_channel_ids
         independent = self.scale_mode.currentIndex() == 1
         groups = axis_unit_groups(
             ((channel_id, str(self._latest[channel_id][2])) for channel_id in visible),
@@ -270,6 +289,12 @@ class SignalPlotPanel(QWidget):
             values = self._latest[channel_id]
             curve.setData(values[0], values[1])
         self._apply_ranges()
+        self._show_coordinate_hint()
+
+    def _show_coordinate_hint(self) -> None:
+        self.coordinate_label.setText(
+            _HIDDEN_TRACE_HINT if self._latest and not self._curves else _COORDINATE_HINT
+        )
 
     def _build_plots(self, signature: tuple[object, ...]) -> None:
         while self.plot_stack_splitter.count():

@@ -95,6 +95,7 @@ class DaqModuleDescriptor:
     reported_model: str | None = None
     reported_slot: int | None = None
     product_category: str | None = None
+    sample_rate_range_hz: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)

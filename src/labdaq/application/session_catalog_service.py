@@ -7,12 +7,17 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from labdaq.errors import LabDAQError
-from labdaq.ports.session import VerificationLevel
+from labdaq.ports.session import Recoverability, SessionCompletionState, VerificationLevel
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from labdaq.ports.session import SessionCatalogPort, SessionReaderPort, SessionSummary
+    from labdaq.ports.session import (
+        SessionCatalogPort,
+        SessionDiscardPort,
+        SessionReaderPort,
+        SessionSummary,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +29,22 @@ class SessionCatalogEntry:
     error_message: str | None = None
     remediation: str | None = None
 
+    @property
+    def discardable(self) -> bool:
+        return (
+            self.valid
+            and self.summary is not None
+            and self.summary.integrity.recoverability is not Recoverability.ACTIVE_WRITER
+            and self.summary.integrity.manifest_state
+            in {
+                SessionCompletionState.COMPLETED,
+                SessionCompletionState.STOPPED,
+                SessionCompletionState.FAULTED,
+                SessionCompletionState.INTERRUPTED,
+                SessionCompletionState.CORRUPT,
+            }
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class SessionCatalog:
@@ -33,9 +54,29 @@ class SessionCatalog:
 
 
 class SessionCatalogService:
-    def __init__(self, catalog: SessionCatalogPort, reader: SessionReaderPort) -> None:
+    def __init__(
+        self,
+        catalog: SessionCatalogPort,
+        reader: SessionReaderPort,
+        discarder: SessionDiscardPort | None = None,
+    ) -> None:
         self._catalog = catalog
         self._reader = reader
+        self._discarder = discarder
+
+    @property
+    def can_discard(self) -> bool:
+        return self._discarder is not None
+
+    def discard(self, parent: Path, entry: SessionCatalogEntry) -> None:
+        if self._discarder is None or not entry.discardable or entry.summary is None:
+            raise LabDAQError(
+                "Select a finalized LabDAQ session to discard.",
+                code="DAQ.STORAGE.SESSION_NOT_DISCARDABLE",
+            )
+        self._discarder.discard_session(
+            parent, entry.session_path, session_id=entry.summary.session_id
+        )
 
     def scan(self, parent: Path) -> SessionCatalog:
         entries: list[SessionCatalogEntry] = []

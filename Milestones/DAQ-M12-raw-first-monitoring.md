@@ -1,7 +1,7 @@
 # DAQ-M12: Raw-First Monitoring and Optional Recording
 
 Status: software/simulator accepted; physical NI verification pending  
-Target: simulator and the supported NI cDAQ-9171 / NI-9239 configuration
+Target: simulator, NI cDAQ-9171 / NI-9239, and NI USB-6451 differential voltage
 
 ## Goal
 
@@ -15,6 +15,12 @@ record, and stop. Qualification and certification are not prerequisites.
   more, with explicit physical channel identities, input range, and sample rate.
   Start requires a usable backend and a technically valid configuration; report
   driver, device, channel, and configuration errors clearly.
+- Default NI raw setup loads the connected supported device's channel list.
+  Operators can hide disabled rows and show them again without altering the
+  enabled channel selection.
+- USB-6451 raw setup accepts custom sample rates within the live driver bounds.
+  NI-9239 setup follows its discrete internal-clock rates. A USB-6451 rate
+  adjustment is reported, with the effective timing used for live and saved data.
 - Show raw voltage against sample-index-derived time, with channel identity,
   units, and rate visible. Use one synchronized acquisition stream and bounded
   live history. Display may discard superseded frames without hiding acquisition

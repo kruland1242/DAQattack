@@ -72,10 +72,12 @@ class ReviewLayoutController:
         root: QSplitter,
         panels: dict[str, ReviewPanel],
         defaults: dict[QSplitter, tuple[int, ...]],
+        *,
+        initially_minimized: tuple[str, ...] = (),
     ) -> None:
         self.root = root
         self.panels = panels
-        self.minimized: set[str] = set()
+        self.minimized = set(initially_minimized)
         self.maximized: str | None = None
         self._defaults = defaults
         self._weights = {splitter: list(map(float, sizes)) for splitter, sizes in defaults.items()}
@@ -128,6 +130,7 @@ class ReviewLayoutController:
         self.escape_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.escape_shortcut.activated.connect(self.restore_maximized)
         self.escape_shortcut.setEnabled(False)
+        self._apply()
 
     def _remember_sizes(self) -> None:
         if self.maximized is not None:

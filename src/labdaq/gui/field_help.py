@@ -53,8 +53,12 @@ FIELD_HELP: Mapping[str, FieldHelp] = MappingProxyType(
             "Current blockers and their remediation are appended below when present.",
         ),
         "setup.profile": _help(
-            "The hardware profile that defines supported chassis, module, channels, and rates.",
-            "LabDAQ uses it to validate discovery and acquisition settings before a run.",
+            "Browse DAQ devices and modules reported by the active backend.",
+            "In default NI raw setup, choose a supported device to load its available inputs.",
+        ),
+        "setup.hide_disabled_channels": _help(
+            "Hide rows for channels whose Enabled boxes are clear.",
+            "Clear this filter to show and re-enable those channels.",
         ),
         "setup.profile_identity": _help(
             "The identity and revision of the active hardware profile.",
@@ -96,7 +100,8 @@ FIELD_HELP: Mapping[str, FieldHelp] = MappingProxyType(
         ),
         "acquisition.sample_rate_hz": _help(
             "The requested samples per second for every synchronized channel.",
-            "LabDAQ validates it against the active hardware profile and selects a compatible recipe.",
+            "For USB-6451 raw monitoring, type a rate in Hz and press Enter or choose a preset. "
+            "LabDAQ validates the rate and selects a compatible recipe.",
             "The driver-reported actual rate is retained separately when available.",
         ),
         "acquisition.read_interval": _help(
@@ -500,7 +505,8 @@ FIELD_HELP: Mapping[str, FieldHelp] = MappingProxyType(
         ),
         "review.channels": _help(
             "Channels included in review, analysis, detection, and selected exports.",
-            "Checked channels share the same synchronized half-open sample range.",
+            "Checked channels share the same synchronized half-open sample range. "
+            "Use the list inside each plot to show or hide its traces.",
         ),
         "review.plot_metadata": _help(
             "The resolved sample range, rate, units, recipe, and spectral settings for the plot.",

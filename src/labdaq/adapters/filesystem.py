@@ -12,6 +12,7 @@ from labdaq.storage.policy import estimate_required_bytes
 
 _SESSION_DIRECTORY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}_.+_[0-9a-fA-F]{8}$")
 _SESSION_MARKERS = ("manifest.json", "raw.h5", "raw.tdms", "events.jsonl")
+SESSION_DISCARD_PREFIX = ".labdaq-discard-"
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -64,7 +65,7 @@ class FileSystemSessionCatalogAdapter:
                 cause=cause,
             ) from cause
         for child in children:
-            if not child.is_dir():
+            if child.name.startswith(SESSION_DISCARD_PREFIX) or not child.is_dir():
                 continue
             if _SESSION_DIRECTORY_PATTERN.fullmatch(child.name) or any(
                 (child / marker).exists() for marker in _SESSION_MARKERS

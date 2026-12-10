@@ -30,6 +30,13 @@ preserves raw and event bytes unchanged, atomically marks the session
 event is corruption; only a truncated final JSONL line may be ignored with a
 warning. Untrustworthy synchronization is `CORRUPT` and is never replayed.
 
+Confirmed session discard is a separate storage operation. It checks the selected
+directory against the catalog root, checks its manifest identity and terminal
+state, and refuses sessions with a writer lock. It renames the directory within
+the catalog root before deleting it. The catalog excludes staged directories
+so an interrupted deletion cannot be mistaken for an intact recording. When
+cleanup fails, the operation reports the location of the remaining files.
+
 ## Consequences
 
 - Append receipts mean that the writer accepted a complete segment; survival of

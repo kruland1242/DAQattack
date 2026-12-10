@@ -17,6 +17,7 @@ def to_canonical_primitive(value: object) -> object:
         return {
             field.name: to_canonical_primitive(getattr(value, field.name))
             for field in fields(value)
+            if not (field.metadata.get("omit_if_none") and getattr(value, field.name) is None)
         }
     if isinstance(value, Enum):
         return value.value

@@ -2,6 +2,33 @@
 
 Status: Software/simulator accepted on Windows; physical NI workflow pending
 
+## Hidden traces and full-range session review
+
+Simulator GUI coverage verifies that live and review plot checkboxes start
+unchecked, and that checking a plot channel reveals its data. **Review
+selected** loads the complete verified raw time span with blank range fields.
+Refreshing export history preserves the active plot and its trace visibility.
+
+The offscreen desktop, field-help, and layout run passed 49 tests. The final
+offscreen `python -m pytest -q` run passed 650 tests with 16 skips and 86.13%
+coverage. Ruff, mypy, import contracts, and the simulator CLI acquisition
+smoke test passed.
+
+## Recorded-channel visibility and review startup layout
+
+The simulator desktop workflow verified **Stop recording**, browser reopen, and
+**End monitoring** with an active recording. Review used the complete saved
+extent and displayed the channel IDs selected in the live plot. The browser,
+session details, channels, and plot panels were available on startup. Analysis,
+structured events, detected events, and export history started minimized with
+their restore controls available.
+
+The focused GUI run passed 14 tests. The final offscreen full suite reported
+646 passed, 16 skipped, and 86.02% coverage. Four console-launcher tests
+could not run because Windows Application Control blocked the local
+`labdaq.exe` with WinError 4551. The Python module simulator acquisition,
+Ruff, mypy, and all five import contracts passed.
+
 ## 2026-09-08 review-panel window controls
 
 All eight session-review panels now support minimize, maximize, and restore inside

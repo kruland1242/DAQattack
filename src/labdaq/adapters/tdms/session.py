@@ -7,7 +7,9 @@ import json
 import logging
 import os
 import platform
+import shutil
 import socket
+import stat
 import time
 import warnings
 from collections import deque
@@ -17,12 +19,13 @@ from importlib.resources import files
 from pathlib import Path
 from threading import Event, RLock
 from typing import IO, TYPE_CHECKING, Any, cast
+from uuid import uuid4
 
 import numpy as np
 from jsonschema import Draft202012Validator, FormatChecker
 
 from labdaq._context import thaw_mapping
-from labdaq.adapters.filesystem import FileSystemCapacityAdapter
+from labdaq.adapters.filesystem import SESSION_DISCARD_PREFIX, FileSystemCapacityAdapter
 from labdaq.domain.enums import (
     CalibrationModel,
     CalibrationSourceKind,
@@ -43,6 +46,7 @@ from labdaq.errors import (
     SessionPathCollisionError,
     SessionSchemaError,
     SessionWriteError,
+    StorageError,
 )
 from labdaq.ports.acquisition import (
     AcquisitionChunk,
@@ -405,6 +409,76 @@ class TdmsSessionStore:
             now=self._now,
             process_is_alive=self._process_is_alive,
         )
+
+    def discard_session(self, parent: Path, path: Path, *, session_id: str) -> None:
+        """Remove one finalized session after checking the confirmed path and identity."""
+        try:
+            root = parent.resolve(strict=True)
+            target = path.resolve(strict=True)
+            directory_info = path.lstat()
+            manifest_info = (target / _MANIFEST_NAME).lstat()
+        except OSError as cause:
+            raise StorageError(
+                "The selected session could not be verified for deletion.",
+                code="DAQ.STORAGE.SESSION_DISCARD_INVALID",
+                context={"session_path": str(path)},
+                remediation="Refresh the catalog and verify the selected session.",
+                cause=cause,
+            ) from cause
+        attributes = getattr(directory_info, "st_file_attributes", 0) | getattr(
+            manifest_info, "st_file_attributes", 0
+        )
+        if (
+            target.parent != root
+            or target.name != path.name
+            or not stat.S_ISDIR(directory_info.st_mode)
+            or not stat.S_ISREG(manifest_info.st_mode)
+            or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise StorageError(
+                "The selected path is not an ordinary session directory in this catalog.",
+                code="DAQ.STORAGE.SESSION_DISCARD_INVALID",
+                context={"session_path": str(path)},
+                remediation="Select a session directory directly inside the catalog root.",
+            )
+        session = _mapping(_read_manifest(target), "session")
+        if _string(session, "session_id") != session_id:
+            raise StorageError(
+                "The session identity changed after confirmation.",
+                code="DAQ.STORAGE.SESSION_DISCARD_INVALID",
+                context={"session_path": str(target)},
+                remediation="Refresh the catalog and verify the selected session.",
+            )
+        if _string(session, "completion_state") in {"initializing", "recording", "finalizing"} or (
+            os.path.lexists(target / _LOCK_NAME)
+        ):
+            raise SessionOwnedError(
+                "The session has a writer lock or has not been finalized.",
+                code="DAQ.STORAGE.SESSION_NOT_DISCARDABLE",
+                context={"session_path": str(target)},
+                remediation="Stop and finalize or recover the session before discarding it.",
+            )
+
+        staged = root / f"{SESSION_DISCARD_PREFIX}{uuid4().hex}"
+        try:
+            target.rename(staged)
+        except OSError as cause:
+            raise StorageError(
+                "Could not move the session for deletion.",
+                code="DAQ.STORAGE.SESSION_DISCARD_FAILED",
+                context={"session_path": str(target)},
+                remediation="Close programs using the session and retry.",
+                cause=cause,
+            ) from cause
+        try:
+            shutil.rmtree(staged)
+        except OSError as cause:
+            raise StorageError(
+                f"Deletion was interrupted. Remaining files are in {staged}.",
+                code="DAQ.STORAGE.SESSION_DISCARD_INCOMPLETE",
+                context={"session_path": str(target), "remaining_path": str(staged)},
+                cause=cause,
+            ) from cause
 
     def summarize_session(
         self,

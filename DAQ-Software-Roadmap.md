@@ -399,7 +399,7 @@ default 600-second target-hardware throughput run remain pending.
 - Parent-folder chooser, filename preview, collision warning, and recent locations
 - Sample-rate, duration, chunk, and calibration controls plus a read-only display of the active baseline-recipe version
 - Hardware-test interface and qualification-report viewer
-- Existing-session browser and metadata summary
+- Existing-session browser, metadata summary, and confirmed discard of finalized recordings
 - Start eligibility derived from backend validation
 
 **Acceptance**
@@ -519,6 +519,12 @@ These should not delay the first dependable release, but the interfaces should l
 Implement one milestone per Codex task. Do not parallelize milestones that depend on unfinished contracts.
 
 [DAQ-M12](Milestones/DAQ-M12-raw-first-monitoring.md) makes raw monitoring and optional recording the default workflow without qualification gates. Existing services and historical evidence remain useful; M08 qualification and M11 release campaigns do not block development or ordinary use. Later tasks may improve diagnostics, processing, packaging, or hardware coverage based on actual needs.
+
+Default NI desktop setup now loads the supported device's differential voltage
+inputs, including the onboard inputs of the USB-6451. Operators can filter the
+setup table to enabled channels and enter a custom USB-6451 sample rate within
+the driver-reported bounds.
+
 ## 9. Codex milestone prompt template
 
 Use the following structure for each implementation request:

@@ -45,6 +45,13 @@ The same review surface is used after a run and from the session browser. Existi
 session, event, processing-recipe, export-sidecar, and export-manifest schema
 versions remain unchanged.
 
+Opening a session requests bounded raw time data over its full verified extent
+in the background. Live plots and historical review start with traces hidden.
+Finalizing a recording carries the visible live channel IDs into the new raw
+review plot as presentation state. The plotted samples still come from the
+saved recording. Review channel selection determines the inputs to analysis,
+detection, and exports.
+
 ## Consequences
 
 - Recording priority and one-reader ownership remain the M04/M05 contracts.

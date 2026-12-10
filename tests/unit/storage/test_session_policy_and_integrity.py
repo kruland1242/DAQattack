@@ -9,6 +9,8 @@ import numpy as np
 import pytest
 
 from labdaq.adapters.configuration_json import JsonConfigurationAdapter
+from labdaq.errors import ErrorSeverity
+from labdaq.ports.daq import DaqEvent
 from labdaq.ports.session import (
     IntegrityIssue,
     IntegrityStatus,
@@ -22,6 +24,7 @@ from labdaq.ports.session import (
 )
 from labdaq.storage.integrity import LogicalDataDigest, file_sha256, logical_sha256
 from labdaq.storage.policy import SessionPathPolicy, estimate_required_bytes
+from labdaq.storage.serialization import to_primitive
 
 FIXTURE = Path("tests/fixtures/configuration/valid-four-channel-synthetic-v1.json")
 SESSION_ID = "12345678-1234-5678-9abc-def012345678"
@@ -30,6 +33,19 @@ CREATED = datetime(2026, 8, 12, 16, 30, 5, tzinfo=UTC)
 
 def _experiment() -> object:
     return JsonConfigurationAdapter().load_experiment_config(FIXTURE)
+
+
+def test_session_serializer_preserves_immutable_rate_warning_context() -> None:
+    warning = DaqEvent(
+        code="DAQ.HARDWARE.RATE_COERCED",
+        severity=ErrorSeverity.WARNING,
+        backend_id="ni",
+        operation="configure",
+        message="The driver selected a supported clock period.",
+        timestamp=CREATED,
+        context={"requested_sample_rate_hz": 123_456.7, "actual_sample_rate_hz": 123_456.790123},
+    )
+    assert to_primitive(warning) == warning.to_dict()
 
 
 def test_session_path_preview_is_stable_uuid_backed_and_warns_for_long_paths(

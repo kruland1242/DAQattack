@@ -14,6 +14,12 @@ stage provenance and existing unit-separated axes make mixed spectra explicit.
 See [ADR-0032](../docs/adr/0032-raw-voltage-spectra-in-session-review.md) and
 [acceptance evidence](../docs/milestones/DAQ-M10-acceptance-evidence.md).
 
+Trace visibility starts off for live acquisition and historical review.
+Finalizing a recording carries visible live channels into a full-span raw review
+plot built from the saved session. **Review selected** also prepares the full
+verified raw time span. The analysis, structured events, detected events, and
+export history panels start minimized.
+
 ## 1. Goal
 
 Complete the laboratory operator workflow by connecting the DAQ-M09 desktop shell to the already tested acquisition, recording, processing, plotting, replay, and export services.

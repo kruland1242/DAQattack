@@ -45,6 +45,8 @@ from labdaq.ports.session import (
 )
 from labdaq.version import __version__
 
+_MAX_DISPLAY_HISTORY_BYTES = 64 * 1024 * 1024
+
 if TYPE_CHECKING:
     from datetime import datetime
     from pathlib import Path
@@ -159,7 +161,9 @@ class OpenAcquisitionCoordinator:
                 )
             previous_engine = self._engine
             self._monitor_state = OpenMonitorState.STARTING
-        runtime = _continuous_experiment(intent.experiment)
+        runtime = _continuous_experiment(
+            intent.experiment, allow_slow_reads=intent.profile.sample_rate_range_hz is not None
+        )
         if previous_engine is not None:
             previous_engine.reset()
             engine = previous_engine
@@ -196,6 +200,7 @@ class OpenAcquisitionCoordinator:
                     )
                 ),
             )
+            capacity = min(capacity, _MAX_DISPLAY_HISTORY_BYTES // (len(positions) * 8))
             with self._lock:
                 self._monitor_terminal.clear()
                 self._recording_terminal.set()
@@ -304,6 +309,7 @@ class OpenAcquisitionCoordinator:
             )
             self._segment = segment
             self._recording_state = OpenRecordingState.PREPARING
+            self._last_storage_fault_code = None
             self._recording_terminal.clear()
             initialization = self._segment_initialization(segment)
         writer: SessionWriterPort | None = None
@@ -771,13 +777,23 @@ class OpenAcquisitionCoordinator:
             )
 
 
-def _continuous_experiment(experiment: ExperimentConfig) -> ExperimentConfig:
+def _continuous_experiment(
+    experiment: ExperimentConfig, *, allow_slow_reads: bool
+) -> ExperimentConfig:
+    acquisition = experiment.acquisition
+    chunk = acquisition.chunk_config
+    if allow_slow_reads:
+        expected_read_seconds = chunk.samples_per_channel / acquisition.sample_rate_hz
+        chunk = replace(
+            chunk, read_timeout_seconds=max(chunk.read_timeout_seconds, 2 * expected_read_seconds)
+        )
     return replace(
         experiment,
         acquisition=replace(
-            experiment.acquisition,
+            acquisition,
             sampling_mode=SamplingMode.CONTINUOUS,
             requested_duration_seconds=None,
+            chunk_config=chunk,
         ),
     )
 

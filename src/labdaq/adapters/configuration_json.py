@@ -358,6 +358,10 @@ class JsonConfigurationAdapter:
     ) -> HardwareProfile:
         self._validate_raw(raw, "hardware_profile", document=document)
         try:
+            rate_range = None
+            if raw.get("sample_rate_range_hz") is not None:
+                minimum, maximum = _array(raw, "sample_rate_range_hz")
+                rate_range = (_number_value(minimum), _number_value(maximum))
             return HardwareProfile(
                 schema_version=_integer(raw, "schema_version"),
                 hardware_profile_id=_string(raw, "hardware_profile_id"),
@@ -387,6 +391,7 @@ class JsonConfigurationAdapter:
                 nominal_calibration_fallback=_decode_nominal_fallback(
                     _optional_object(raw, "nominal_calibration_fallback")
                 ),
+                sample_rate_range_hz=rate_range,
             )
         except (KeyError, TypeError, ValueError) as cause:
             raise self._construction_error("hardware_profile", document, cause) from cause

@@ -3,12 +3,14 @@ from __future__ import annotations
 from dataclasses import replace
 from functools import partial
 from threading import Event
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
 from labdaq.adapters.configuration_json import JsonConfigurationAdapter
+from labdaq.adapters.ni import driver as ni_driver
 from labdaq.adapters.ni.adapter import NIDaqmxAdapter
 from labdaq.adapters.ni.driver import (
     NiDeviceSnapshot,
@@ -17,6 +19,11 @@ from labdaq.adapters.ni.driver import (
     NiWarningSnapshot,
 )
 from labdaq.application.acquisition_engine import AcquisitionEngine
+from labdaq.application.configuration_workspace import (
+    ConfigurationWorkspaceService,
+    onboard_voltage_profile,
+)
+from labdaq.application.daq_service import DaqService
 from labdaq.ports.acquisition import AcquisitionState
 from labdaq.ports.daq import (
     DaqCleanupError,
@@ -37,6 +44,60 @@ from labdaq.ports.daq import (
 
 if TYPE_CHECKING:
     from labdaq.domain.models import ExperimentConfig, HardwareProfile
+
+
+def test_local_discovery_includes_standalone_devices_and_attached_modules(
+    monkeypatch: pytest.MonkeyPatch,
+    baseline_profile: HardwareProfile,
+    synthetic_experiment: ExperimentConfig,
+) -> None:
+    module = SimpleNamespace(
+        name="BenchMod2",
+        product_category="C_SERIES_MODULE",
+        product_type="NI 9472",
+        serial_num=2,
+        is_simulated=False,
+        compact_daq_slot_num=2,
+        ai_physical_chans=(),
+    )
+    chassis = SimpleNamespace(
+        name="Bench",
+        product_category="COMPACT_DAQ_CHASSIS",
+        product_type="cDAQ-9174",
+        serial_num=1,
+        is_simulated=False,
+        chassis_module_devices=(module,),
+    )
+    standalone = SimpleNamespace(
+        name="Dev1",
+        product_category="USBDAQ",
+        product_type="USB-6002",
+        serial_num=3,
+        is_simulated=False,
+    )
+    system = SimpleNamespace(
+        devices=(module, chassis, standalone),
+        driver_version=SimpleNamespace(major_version=25, minor_version=0, update_version=0),
+    )
+    monkeypatch.setattr(ni_driver, "System", SimpleNamespace(local=lambda: system))
+
+    adapter = NIDaqmxAdapter(ni_driver.NidaqmxDriver())
+    report = adapter.discover()
+
+    assert [(device.alias, device.model) for device in report.devices] == [
+        ("Bench", "cDAQ-9174"),
+        ("Dev1", "USB-6002"),
+    ]
+    (attached,) = report.devices[0].modules
+    assert attached.model == "NI 9472"
+    assert attached.reported_slot == 2
+    assert attached.available_channels == ()
+    assert attached.supported_sample_rates_hz == ()
+    assert report.devices[1].modules == ()
+    validation = adapter.validate(baseline_profile, synthetic_experiment)
+    assert not validation.accepted
+    assert validation.selected_device_id is None
+    assert any(issue.field_path == "devices[0]" for issue in validation.errors)
 
 
 class FakeNiError(Exception):
@@ -208,6 +269,97 @@ def _accepted(
     report = adapter.validate(profile, experiment)
     assert report.accepted, report.errors
     return adapter
+
+
+def test_usb_6451_acquires_selected_differential_voltage_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+    baseline_profile: HardwareProfile,
+) -> None:
+    usb = SimpleNamespace(
+        name="Dev1",
+        product_category="MIODAQ",
+        product_type="USB-6451",
+        serial_num=31,
+        is_simulated=False,
+        ai_simultaneous_sampling_supported=True,
+        ai_voltage_rngs=(-10.0, 10.0),
+        ai_min_rate=100_000_000.0 / (2**32 - 1),
+        ai_max_multi_chan_rate=1_000_000.0,
+        ai_samp_modes=("FINITE", "CONTINUOUS"),
+        ai_physical_chans=tuple(
+            SimpleNamespace(
+                name=f"Dev1/ai{index}",
+                ai_term_cfgs=("DIFF", "RSE") if index < 8 else ("RSE",),
+                ai_meas_types=("VOLTAGE",),
+            )
+            for index in range(16)
+        ),
+    )
+    system = SimpleNamespace(
+        devices=(usb,),
+        driver_version=SimpleNamespace(major_version=25, minor_version=0, update_version=0),
+    )
+    monkeypatch.setattr(ni_driver, "System", SimpleNamespace(local=lambda: system))
+    driver = FakeDriver(ni_driver.NidaqmxDriver().discover())
+    daq = DaqService(NIDaqmxAdapter(driver))
+    (device,) = daq.discover().devices
+    profile = onboard_voltage_profile(device)
+    assert profile is not None
+    assert profile.maximum_channel_count == 8
+    assert profile.sample_rate_range_hz == (usb.ai_min_rate, 1_000_000.0)
+    assert tuple(channel.channel_index for channel in profile.supported_physical_channels) == tuple(
+        range(8)
+    )
+    workspace = ConfigurationWorkspaceService(
+        JsonConfigurationAdapter(), active_recipe_id="baseline", active_recipe_version="v1"
+    )
+    workspace.create_from_template(baseline_profile, "raw-voltage-v1")
+    workspace.update_field("experiment.name", "USB measurements")
+    draft = workspace.select_raw_profile(profile)
+    assert draft.normalized is not None, draft.issues
+    assert len(draft.normalized.acquisition.channel_ids) == 8
+    for index in range(7):
+        draft = workspace.update_field(f"channels[{index}].enabled", False)
+    assert draft.normalized is not None, draft.issues
+    assert draft.normalized.acquisition.channel_ids == ("ai7",)
+    summary = daq.acquire_test(
+        profile, draft.normalized, sample_limit=16, chunk_size=8, timeout_seconds=1.0
+    )
+    assert summary.ordered_channel_ids == ("ai7",)
+    assert summary.cleanup_succeeded
+    assert driver.tasks[0].channels == ["Dev1/ai7"]
+    requested_rate = 123_456.7
+    draft = workspace.update_sample_rate(requested_rate)
+    assert draft.normalized is not None, draft.issues
+    assert draft.normalized.acquisition.chunk_config.samples_per_channel == 12_346
+    quantized = FakeTask()
+    quantized.actual_rate = 100_000_000.0 / 810
+    driver.next_tasks.append(quantized)
+    summary = daq.acquire_test(
+        profile, draft.normalized, sample_limit=16, chunk_size=8, timeout_seconds=1.0
+    )
+    assert summary.requested_sample_rate_hz == requested_rate
+    assert summary.actual_sample_rate_hz == quantized.actual_rate
+    assert any(event.code == "DAQ.HARDWARE.RATE_COERCED" for event in summary.events)
+    distant_rate = FakeTask()
+    distant_rate.actual_rate = 50_000.0
+    driver.next_tasks.append(distant_rate)
+    with pytest.raises(DaqVerificationError):
+        daq.acquire_test(
+            profile, draft.normalized, sample_limit=16, chunk_size=8, timeout_seconds=1.0
+        )
+    assert distant_rate.closed
+    minimum = workspace.update_sample_rate(usb.ai_min_rate)
+    assert minimum.normalized is not None, minimum.issues
+    assert minimum.normalized.acquisition.chunk_config.samples_per_channel == 1
+    assert workspace.update_sample_rate(1_000_000.0).normalized is not None
+    original = workspace.select_raw_profile(baseline_profile)
+    assert original.normalized is not None
+    assert len(original.normalized.acquisition.channel_ids) == 4
+    restored = workspace.select_raw_profile(profile)
+    assert restored.normalized is not None
+    assert restored.normalized.session.experiment_name == "USB measurements"
+    assert restored.normalized.acquisition.channel_ids == ("ai7",)
 
 
 def test_discovery_normalizes_bnc_model_and_preserves_driver_identity() -> None:

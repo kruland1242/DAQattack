@@ -26,6 +26,26 @@ events.
 Local aliases address devices but do not define identity. Discovery preserves
 raw model, serial, category, and physical slot while exposing canonical model
 and zero-based logical slot values to the hardware-independent port.
+Discovery includes standalone devices reported by the local DAQmx system as
+well as chassis and their installed modules. Attached modules appear under
+their chassis. Acquisition still requires validation against the active
+hardware profile.
+
+The USB-6451 exposes its onboard inputs through the existing module abstraction,
+with no physical slot. The adapter includes only channels that NI-DAQmx reports
+as differential voltage inputs and requires simultaneous-sampling support.
+The desktop raw setup derives an in-memory profile from the discovered bank,
+including its driver-reported sample-rate bounds. Presets are shortcuts within
+those bounds. DAQmx verifies the configured voltage task. For the USB-6451 the
+returned rate may differ by at most one 10 ns timing tick in the sample period.
+An adjustment produces a structured warning. The acquisition records requested
+and effective rates separately and uses the effective rate for sample timing.
+The same profile, discovery, and configuration records identify the device and
+channel order in a saved session. Open monitoring allows for the duration of
+slow reads and limits its live-history allocation to 64 MiB, independently of
+the recording path.
+The USB profile is for open raw monitoring and recording. The NI-9239 equipment
+profile continues to define the qualified workflow.
 
 ## Consequences
 

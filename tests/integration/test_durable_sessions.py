@@ -39,6 +39,7 @@ from labdaq.errors import (
     SessionPathCollisionError,
     SessionSchemaError,
     SessionWriteError,
+    StorageError,
 )
 from labdaq.ports.acquisition import (
     AcquisitionChunk,
@@ -1023,6 +1024,36 @@ def test_receipts_and_repeated_create_finalize_reopen_cycles(tmp_path: Path) -> 
         assert completion.integrity.overall is IntegrityStatus.PASS
         assert completion.session_path not in created
         created.add(completion.session_path)
+
+
+def test_discard_checks_session_identity_and_writer_ownership(tmp_path: Path) -> None:
+    session = _direct_session(tmp_path)
+    plan = session.initialization.plan
+    path = plan.session_path
+    neighbor = tmp_path / "other-data"
+    neighbor.mkdir()
+    (neighbor / "keep.txt").write_text("keep", encoding="utf-8")
+
+    try:
+        with pytest.raises(SessionOwnedError, match="writer lock"):
+            session.store.discard_session(tmp_path, path, session_id=plan.session_id)
+        assert path.is_dir()
+        session.writer.append_chunk(_chunk(session))
+        session.writer.finalize(SessionFinalization(_completion(session, 10)))
+    finally:
+        session.writer.close()
+        session.adapter.close()
+
+    with pytest.raises(StorageError, match="catalog"):
+        session.store.discard_session(neighbor, path, session_id=plan.session_id)
+    with pytest.raises(StorageError, match="identity changed"):
+        session.store.discard_session(tmp_path, path, session_id=str(uuid4()))
+    assert path.is_dir()
+
+    session.store.discard_session(tmp_path, path, session_id=plan.session_id)
+
+    assert list(tmp_path.iterdir()) == [neighbor]
+    assert (neighbor / "keep.txt").read_text(encoding="utf-8") == "keep"
 
 
 def test_active_writer_then_explicit_recovery_preserves_raw_prefix(tmp_path: Path) -> None:

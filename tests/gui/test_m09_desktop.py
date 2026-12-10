@@ -6,8 +6,15 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QSettings, Qt
-from PySide6.QtWidgets import QLabel, QListWidgetItem, QMessageBox, QSplitter
+from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QSplitter,
+)
 
 from labdaq.adapters.qt_preferences import QSettingsPreferenceAdapter
 from labdaq.application.configuration_workspace import FieldIssue
@@ -44,6 +51,8 @@ from labdaq.ports.session import SessionCompletionState, SessionFaultSummary
 if TYPE_CHECKING:
     from pathlib import Path
 
+    import pytest
+
 
 def _preferences(tmp_path: Path) -> QSettingsPreferenceAdapter:
     settings = QSettings(str(tmp_path / "desktop.ini"), QSettings.Format.IniFormat)
@@ -54,7 +63,14 @@ def _assert_first_splitter_handle_moves(splitter: QSplitter, qtbot: object) -> N
     before = splitter.sizes()
     assert len(before) >= 2
     assert all(size > 0 for size in before)
-    splitter.moveSplitter(before[0] + 30, 1)
+    lower, upper = splitter.getRange(1)
+    assert lower < upper
+    handle = splitter.handle(1)
+    position = handle.x() if splitter.orientation() == Qt.Orientation.Horizontal else handle.y()
+    target = min(position + 30, upper)
+    if target <= position:
+        target = max(position - 30, lower)
+    splitter.moveSplitter(target, 1)
     qtbot.wait(10)  # type: ignore[attr-defined]
     assert splitter.sizes() != before
     assert all(size > 0 for size in splitter.sizes())
@@ -66,6 +82,11 @@ def _assert_splitter_tiles_are_bordered(splitter: QSplitter) -> None:
     assert all(
         splitter.widget(index).property(TILE_PROPERTY) is True for index in range(splitter.count())
     )
+
+
+def _show_plot_channels(channels: QListWidget) -> None:
+    for index in range(channels.count()):
+        channels.item(index).setCheckState(Qt.CheckState.Checked)
 
 
 def test_sample_rate_selector_updates_batch_interval_and_recipe(
@@ -91,6 +112,167 @@ def test_sample_rate_selector_updates_batch_interval_and_recipe(
     assert "100.020 ms" in window.read_interval_label.text()
     assert "baseline-low-rate" in window.recipe_box.toPlainText()
     assert "SHA-256" in window.recipe_box.toPlainText()
+
+
+def test_hardware_dropdown_lists_discovery_and_refreshes_with_invalid_settings(
+    qtbot: object,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, window = create_desktop_application(
+        backend="simulated",
+        argv=[],
+        preferences=_preferences(tmp_path),
+    )
+    qtbot.addWidget(window)  # type: ignore[attr-defined]
+    qtbot.waitUntil(lambda: window.discovery_label.text() == "Compatible", timeout=5_000)  # type: ignore[attr-defined]
+    discovery = window.hardware.discovery
+    assert discovery is not None
+    (chassis,) = discovery.devices
+    (module,) = chassis.modules
+    selector = window.profile_selector
+    assert selector.currentData() == module.module_id
+    assert "profile match" in selector.currentText()
+
+    standalone = replace(
+        chassis, device_id="usb-1", alias="Dev1", model="USB-6002", modules=(), simulated=False
+    )
+    devices = [chassis, standalone]
+    daq = window.presenter.services.daq
+    assert daq is not None
+    monkeypatch.setattr(daq, "discover", lambda: replace(discovery, devices=tuple(devices)))
+    window.field_editors["acquisition.chunk_size"].setText("")
+    window.field_editors["acquisition.chunk_size"].editingFinished.emit()
+    assert window.draft.normalized is None
+    window.discover_button.click()
+    qtbot.waitUntil(lambda: selector.count() == 3, timeout=5_000)  # type: ignore[attr-defined]
+
+    assert selector.currentData() == module.module_id
+    assert selector.itemText(selector.findData("usb-1")) == "USB-6002 [Dev1]"
+    assert window.discovery_label.text() == "Waiting for valid acquisition settings"
+    assert window.hardware.validation is None
+
+    devices.clear()
+    window.discover_button.click()
+    qtbot.waitUntil(lambda: selector.count() == 0, timeout=5_000)  # type: ignore[attr-defined]
+    assert not selector.isEnabled()
+    assert window.discovery_label.text() == "No DAQ hardware detected"
+
+
+def test_setup_selects_discovered_channel_count_and_hides_disabled_rows(
+    qtbot: object,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, window = create_desktop_application(
+        backend="simulated", argv=[], preferences=_preferences(tmp_path)
+    )
+    qtbot.addWidget(window)  # type: ignore[attr-defined]
+    qtbot.waitUntil(lambda: window.hardware.validation is not None, timeout=5_000)  # type: ignore[attr-defined]
+    discovery = window.hardware.discovery
+    validation = window.hardware.validation
+    assert discovery is not None and validation is not None
+    (chassis,) = discovery.devices
+    (module,) = chassis.modules
+    usb_id = "ni:usb-6451:Dev1"
+    channels = tuple(f"Dev1/ai{index}" for index in range(8))
+    bank = replace(
+        module,
+        model="USB-6451",
+        available_channels=channels,
+        module_id=usb_id,
+        parent_device_id=usb_id,
+        supported_sample_rates_hz=(1_000_000.0, 50_000.0, 25_000.0, 0.023283064370807974),
+        sample_rate_range_hz=(0.023283064370807974, 1_000_000.0),
+    )
+    usb = replace(
+        chassis, model="USB-6451", alias="Dev1", simulated=False, device_id=usb_id, modules=(bank,)
+    )
+    devices = [usb]
+    daq = window.presenter.services.daq
+    assert daq is not None
+    original_validate = daq.validate
+
+    def validate(profile, experiment):
+        if profile.hardware_profile_id == "usb-6451-raw-voltage":
+            return replace(
+                validation,
+                hardware_profile_id=profile.hardware_profile_id,
+                profile_revision=profile.profile_revision,
+                selected_device_id=usb_id,
+                selected_module_id=usb_id,
+                ordered_logical_channels=experiment.acquisition.channel_ids,
+                ordered_physical_channels=tuple(
+                    f"Dev1/{channel}" for channel in experiment.acquisition.channel_ids
+                ),
+            )
+        return original_validate(profile, experiment)
+
+    monkeypatch.setattr(daq, "discover", lambda: replace(discovery, devices=tuple(devices)))
+    monkeypatch.setattr(daq, "validate", validate)
+    monkeypatch.setattr(window, "_automatic_hardware_profiles", True)
+    window.discover_button.click()
+    qtbot.waitUntil(  # type: ignore[attr-defined]
+        lambda: window.channel_table.rowCount() == 8 and window.open_start_button.isEnabled(),
+        timeout=5_000,
+    )
+    assert window.channel_table.item(7, 4).text() == "Dev1/ai7"
+    assert not window.acquisition_mode.isEnabled()
+    assert window.profile_selector.count() == 1
+    assert window.sample_rate_selector.count() == 4
+    assert window.sample_rate_selector.isEditable()
+    rate_editor = window.sample_rate_selector.lineEdit()
+    assert rate_editor is not None
+    rate_editor.setText("123456.7")
+    rate_editor.editingFinished.emit()
+    assert window.draft.normalized is not None
+    assert window.draft.normalized.acquisition.sample_rate_hz == 123_456.7
+    assert window.draft.normalized.acquisition.chunk_config.samples_per_channel == 12_346
+    rate_editor.setText("1000000.1")
+    rate_editor.editingFinished.emit()
+    assert window.draft.normalized is None
+    assert not window.open_start_button.isEnabled()
+    assert "1,000,000 Hz" in window.sample_rate_selector.toolTip()
+    window.sample_rate_selector.setCurrentIndex(window.sample_rate_selector.findData(50_000.0))
+    assert window.draft.normalized is not None
+    assert window.draft.normalized.acquisition.sample_rate_hz == 50_000
+
+    window.hide_disabled_channels.setChecked(True)
+    window.channel_table.item(1, 1).setCheckState(Qt.CheckState.Unchecked)
+    assert window.channel_table.isRowHidden(1)
+    assert not window.channel_table.isRowHidden(7)
+    assert window.draft.normalized is not None
+    assert window.draft.normalized.acquisition.channel_ids == (
+        "ai0",
+        "ai2",
+        "ai3",
+        "ai4",
+        "ai5",
+        "ai6",
+        "ai7",
+    )
+    window.hide_disabled_channels.setChecked(False)
+    assert not window.channel_table.isRowHidden(1)
+    assert window.channel_table.item(1, 1).checkState() == Qt.CheckState.Unchecked
+
+    unsupported = replace(usb, model="USB-6002", device_id="ni:usb-6002:Dev2", modules=())
+    devices.extend((chassis, unsupported))
+    window.discover_button.click()
+    qtbot.waitUntil(lambda: window.profile_selector.count() == 4, timeout=5_000)  # type: ignore[attr-defined]
+    unsupported_index = window.profile_selector.findData(unsupported.device_id)
+    window.profile_selector.setCurrentIndex(unsupported_index)
+    window.profile_selector.activated.emit(unsupported_index)
+    assert window.profile_selector.currentData() == usb_id
+    assert "No raw acquisition profile for USB-6002" in window.statusBar().currentMessage()
+    chassis_index = window.profile_selector.findData(chassis.device_id)
+    window.profile_selector.setCurrentIndex(chassis_index)
+    window.profile_selector.activated.emit(chassis_index)
+    assert window.channel_table.rowCount() == 4
+    usb_index = window.profile_selector.findData(usb_id)
+    window.profile_selector.setCurrentIndex(usb_index)
+    window.profile_selector.activated.emit(usb_index)
+    assert window.channel_table.rowCount() == 8
+    assert window.channel_table.item(1, 1).checkState() == Qt.CheckState.Unchecked
 
 
 def test_review_event_selection_and_located_extrema_rendering(
@@ -199,6 +381,16 @@ def test_open_acquisition_controls_render_independent_monitor_and_recording_stat
     assert window.open_end_button.isEnabled()
     assert not window.open_channel.isEnabled()
     assert "monitored 75000" in window.acquisition_counts_label.text()
+    window._update_readiness()
+    assert window.open_record_button.isEnabled()
+    assert window.open_end_button.isEnabled()
+    with monkeypatch.context() as pending:  # type: ignore[attr-defined]
+        pending.setattr(window.runner, "busy", lambda key: key == "open-record")
+        window._render_open_status(status)
+        assert not window.open_record_button.isEnabled()
+        window._render_open_status(replace(status, recording_state=OpenRecordingState.PREPARING))
+        assert window.open_record_button.isEnabled()
+        assert window.open_record_button.text() == "Stop recording"
 
     recording = replace(
         status,
@@ -251,6 +443,12 @@ def test_open_acquisition_controls_render_independent_monitor_and_recording_stat
         lambda: replace(recording, recording_state=OpenRecordingState.FINALIZING),
     )
     saved = SimpleNamespace(session_path=tmp_path / "segment-1")
+    reviewed: list[tuple[Path, bool]] = []
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        window,
+        "_load_review",
+        lambda path, *, show_review: reviewed.append((path, show_review)),
+    )
     monkeypatch.setattr(  # type: ignore[attr-defined]
         window.presenter,
         "wait_for_open_recording",
@@ -268,6 +466,7 @@ def test_open_acquisition_controls_render_independent_monitor_and_recording_stat
     window._toggle_open_recording()
     assert "open-record-stop" in submitted
     assert "monitoring continues" in window.statusBar().currentMessage()
+    assert reviewed == [(saved.session_path, False)]
 
     readiness = SimpleNamespace(eligible=True)
     # Destination workers may still deliver readiness updates during this test.
@@ -611,6 +810,8 @@ def test_spectral_panels_group_units_and_clear_failed_results(
         ("ai3", "ai3 — Raw voltage", "V", [0.0, 1.0], [0.001, 0.002]),
     )
     panel._set_series(values, x_label="Frequency", x_unit="Hz")
+    assert not panel._curves
+    _show_plot_channels(panel.channels)
     assert set(panel._plots) == {"g", "V"}
     assert set(panel._curves) == {"accel-x", "ai3"}
     panel._set_series(values[1:], x_label="Frequency", x_unit="Hz")
@@ -832,6 +1033,10 @@ def test_functional_preview_defaults_open_and_timed_launches_without_confirmatio
     assert window.review_extrema_table.rowCount() == 3
     assert len(window.review_fft_plot._latest) == 4
     assert len(window.review_psd_plot._latest) == 4
+    assert not window.review_fft_plot._curves
+    assert not window.review_psd_plot._curves
+    _show_plot_channels(window.review_fft_plot.channels)
+    _show_plot_channels(window.review_psd_plot.channels)
     assert set(window.review_fft_plot._plots) == {"g", "V"}
     assert set(window.review_psd_plot._plots) == {"g^2/Hz", "V^2/Hz"}
     for index in range(3):
@@ -951,9 +1156,28 @@ def test_raw_monitor_gui_selects_channels_and_records_repeated_segments(
         assert window._open_status.ordered_channel_ids == expected
         assert not list(tmp_path.glob("*/manifest.json"))
 
-        window.destination_edit.setText(str(tmp_path))
+        qtbot.waitUntil(lambda: window.raw_live_plot.channels.count() == 2, timeout=10_000)  # type: ignore[attr-defined]
+        assert not window.raw_live_plot._curves
+        missing_parent = tmp_path / "missing-recording-folder"
+        window.destination_edit.setText(str(missing_parent))
+        window.destination_edit.editingFinished.emit()
+        prompts: list[str] = []
+
+        def choose_parent(_parent: object, title: str) -> str:
+            prompts.append(title)
+            return str(tmp_path)
+
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", choose_parent)  # type: ignore[attr-defined]
         paths = []
-        for _ in range(2):
+        window.navigation.setCurrentRow(2)
+        for visible_id in expected:
+            for index in range(window.raw_live_plot.channels.count()):
+                item = window.raw_live_plot.channels.item(index)
+                item.setCheckState(
+                    Qt.CheckState.Checked
+                    if item.data(Qt.ItemDataRole.UserRole) == visible_id
+                    else Qt.CheckState.Unchecked
+                )
             qtbot.waitUntil(lambda: window.open_record_button.isEnabled(), timeout=10_000)  # type: ignore[attr-defined]
             qtbot.mouseClick(window.open_record_button, Qt.MouseButton.LeftButton)  # type: ignore[attr-defined]
             qtbot.waitUntil(  # type: ignore[attr-defined]
@@ -978,18 +1202,118 @@ def test_raw_monitor_gui_selects_channels_and_records_repeated_segments(
             )
             paths.append(window._open_status.last_recording.session_path)
             assert window._open_status.active
+            assert window._open_status.storage_fault_code is None
+            qtbot.waitUntil(  # type: ignore[attr-defined]
+                lambda selected=visible_id: (
+                    window._review_path == paths[-1]
+                    and window.review_plot.selection_range is not None
+                    and window.review_plot.visible_channel_ids == (selected,)
+                ),
+                timeout=10_000,
+            )
+            assert tuple(window.review_plot._latest) == expected
+            assert window.navigation.currentRow() == 2
         assert paths[0] != paths[1]
+        assert prompts == ["Choose an existing writable folder"]
+        assert window.destination_edit.text() == str(tmp_path)
+        assert not missing_parent.exists()
         for path in paths:
             assert path.parent == tmp_path
             review = window.presenter.load_session_review(path)
             assert review.summary.ordered_channel_ids == expected
 
+        window.browser_root.setText(str(tmp_path))
+        window._scan_sessions()
+        qtbot.waitUntil(lambda: window.session_table.rowCount() == 2, timeout=8_000)  # type: ignore[attr-defined]
+        window.navigation.setCurrentRow(3)
+        row = next(
+            index
+            for index, entry in enumerate(window._catalog_entries)
+            if entry.session_path == paths[-1]
+        )
+        window.session_table.selectRow(row)
+        previous_review = window._review
+        qtbot.mouseClick(window.session_review_button, Qt.MouseButton.LeftButton)  # type: ignore[attr-defined]
+        qtbot.waitUntil(  # type: ignore[attr-defined]
+            lambda: (
+                window._review is not previous_review
+                and window.review_plot.visible_channel_ids == (expected[-1],)
+            ),
+            timeout=10_000,
+        )
+        window.navigation.setCurrentRow(2)
+
+        qtbot.waitUntil(lambda: window.open_record_button.isEnabled(), timeout=10_000)  # type: ignore[attr-defined]
+        qtbot.mouseClick(window.open_record_button, Qt.MouseButton.LeftButton)  # type: ignore[attr-defined]
+        qtbot.waitUntil(  # type: ignore[attr-defined]
+            lambda: (
+                window._open_status is not None
+                and window._open_status.recording_state is OpenRecordingState.RECORDING
+                and window._open_status.recording_persisted_samples > 0
+            ),
+            timeout=10_000,
+        )
         qtbot.waitUntil(lambda: window.open_end_button.isEnabled(), timeout=10_000)  # type: ignore[attr-defined]
         qtbot.mouseClick(window.open_end_button, Qt.MouseButton.LeftButton)  # type: ignore[attr-defined]
         qtbot.waitUntil(  # type: ignore[attr-defined]
             lambda: window._open_status is not None and not window._open_status.active,
             timeout=10_000,
         )
+        qtbot.waitUntil(  # type: ignore[attr-defined]
+            lambda: (
+                window._review_path is not None
+                and window._review_path not in paths
+                and window.review_plot.visible_channel_ids == (expected[-1],)
+            ),
+            timeout=10_000,
+        )
+        recorded_path = window._review_path
+        assert recorded_path is not None
+        window.navigation.setCurrentRow(3)
+        window._scan_sessions()
+        qtbot.waitUntil(lambda: window.session_table.rowCount() == 3, timeout=8_000)  # type: ignore[attr-defined]
+        window.session_table.selectAll()
+        assert not window.session_discard_button.isEnabled()
+        window.session_table.clearSelection()
+        assert not window.session_discard_button.isEnabled()
+        window.session_table.selectRow(
+            next(
+                index
+                for index, entry in enumerate(window._catalog_entries)
+                if entry.session_path == recorded_path
+            )
+        )
+        qtbot.waitUntil(window.session_discard_button.isEnabled, timeout=8_000)  # type: ignore[attr-defined]
+
+        original_exec = QMessageBox.exec
+        choices = iter(("Cancel", "Delete session"))
+
+        def answer(dialog: QMessageBox) -> int:
+            assert str(recorded_path) in dialog.text()
+            cancel = dialog.button(QMessageBox.StandardButton.Cancel)
+            assert dialog.defaultButton() is cancel
+            assert dialog.escapeButton() is cancel
+            choice = next(choices)
+            button = (
+                cancel
+                if choice == "Cancel"
+                else next(button for button in dialog.buttons() if button.text() == choice)
+            )
+            QTimer.singleShot(0, button.click)
+            return original_exec(dialog)
+
+        monkeypatch.setattr(QMessageBox, "exec", answer)  # type: ignore[attr-defined]
+        window.session_discard_button.click()
+        assert recorded_path.is_dir()
+        assert window.session_table.rowCount() == 3
+
+        window.session_discard_button.click()
+        qtbot.waitUntil(lambda: window.session_table.rowCount() == 2, timeout=8_000)  # type: ignore[attr-defined]
+        assert not recorded_path.exists()
+        assert window._review is None
+        assert window._review_path is None
+        assert not window.review_plot._latest
+        assert all(path.is_dir() for path in paths)
         window.close()
         qtbot.waitUntil(lambda: not window.isVisible(), timeout=5_000)  # type: ignore[attr-defined]
 
@@ -1161,12 +1485,11 @@ def test_commissioning_gui_launches_and_reopens_raw_diagnostic(
     monkeypatch.setattr(  # type: ignore[attr-defined]
         window,
         "_request_review_plot",
-        lambda: automatic_requests.append(True),
+        lambda **_kwargs: automatic_requests.append(True),
     )
     for state in (SessionCompletionState.STOPPED, SessionCompletionState.FAULTED):
         window._review_ready(  # type: ignore[attr-defined]
             replace(review, summary=replace(review.summary, completion_state=state)),
-            automatic=True,
         )
     assert automatic_requests == [True, True]
 
@@ -1179,7 +1502,6 @@ def test_commissioning_gui_launches_and_reopens_raw_diagnostic(
                 raw_data_available=False,
             ),
         ),
-        automatic=True,
     )
     assert automatic_requests == [True, True]
     assert "No persisted raw samples" in window.review_plot_metadata.text()
@@ -1319,6 +1641,12 @@ def test_plot_workspaces_are_dominant_resizable_and_navigation_collapses(
             )
         )
     )
+    assert not window.raw_live_plot._curves
+    assert all(
+        window.raw_live_plot.channels.item(index).checkState() == Qt.CheckState.Unchecked
+        for index in range(window.raw_live_plot.channels.count())
+    )
+    _show_plot_channels(window.raw_live_plot.channels)
     qtbot.wait(20)  # type: ignore[attr-defined]
     assert window.raw_live_plot.plot_stack_splitter.count() == 2
     _assert_splitter_tiles_are_bordered(window.raw_live_plot.plot_stack_splitter)
@@ -1326,6 +1654,7 @@ def test_plot_workspaces_are_dominant_resizable_and_navigation_collapses(
     _assert_first_splitter_handle_moves(window.raw_live_plot.plot_stack_splitter, qtbot)
 
     window.navigation.setCurrentRow(3)
+    window.review_layout.reset()
     qtbot.wait(20)  # type: ignore[attr-defined]
     browser_height, review_plot_height, diagnostics_height = (
         window.review_workspace_splitter.sizes()
@@ -1610,6 +1939,8 @@ def test_complete_gui_qualification_launch_intent_and_catalog_workflow(
     assert window.review_start_seconds.text() == ""
     assert window.review_stop_seconds.text() == ""
     assert len(window.review_plot._latest) == 4
+    assert not window.review_plot._curves
+    _show_plot_channels(window.review_plot.channels)
 
     window.review_start_seconds.setText("0")
     window.review_stop_seconds.setText("0.01")
@@ -1668,6 +1999,7 @@ def test_complete_gui_qualification_launch_intent_and_catalog_workflow(
         for index in range(window.review_channels.count())
     )
     latest = plot._latest
+    visible_curves = set(plot._curves)
     window.review_layout.minimize("plot")
     window.review_layout.restore("plot")
     window.review_layout.toggle_maximize("plot")
@@ -1694,6 +2026,8 @@ def test_complete_gui_qualification_launch_intent_and_catalog_workflow(
         timeout=10_000,
     )
     assert "completed" in window.review_artifacts.toPlainText()
+    assert plot._latest is latest
+    assert set(plot._curves) == visible_curves
     for button, expected_count in (
         (window.export_png_button, 2),
         (window.export_svg_button, 3),
@@ -1735,15 +2069,36 @@ def test_complete_gui_qualification_launch_intent_and_catalog_workflow(
     assert "Hardware:" in window.session_details.toPlainText()
     previous_review = window._review
     window.review_layout.minimize("session_details")
+    qtbot.mouseClick(window.session_review_button, Qt.MouseButton.LeftButton)  # type: ignore[attr-defined]
     window.review_layout.toggle_maximize("analysis")
-    window._review_selected_session()
     qtbot.waitUntil(  # type: ignore[attr-defined]
         lambda: not window.runner.busy("review") and window._review is not previous_review,
         timeout=15_000,
     )
-    assert window.review_layout.minimized == {"session_details"}
+    assert window.review_layout.minimized == {
+        "session_details",
+        "events",
+        "detected_events",
+        "exports",
+    }
     assert window.review_layout.maximized == "analysis"
+    assert window._review is not None
+    summary = window._review.summary
+    full_extent = (0.0, summary.persisted_samples_per_channel / summary.actual_sample_rate_hz)
+    qtbot.waitUntil(  # type: ignore[attr-defined]
+        lambda: window.review_plot.selection_range == full_extent,
+        timeout=15_000,
+    )
+    assert not window.review_plot._curves
+    assert window.review_start_seconds.text() == ""
+    assert window.review_stop_seconds.text() == ""
     window.review_layout.reset()
+    first_channel = window.review_plot.channels.item(0)
+    first_channel.setCheckState(Qt.CheckState.Checked)
+    assert tuple(window.review_plot._curves) == (first_channel.data(Qt.ItemDataRole.UserRole),)
+    assert f"samples [0, {summary.persisted_samples_per_channel})" in (
+        window.review_plot_metadata.text()
+    )
     window.session_table.selectRow(invalid_row)
     assert "Invalid catalog entry" in window.session_details.toPlainText()
 

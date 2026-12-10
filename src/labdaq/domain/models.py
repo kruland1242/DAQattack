@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import date, datetime  # noqa: TC003 - runtime validation rejects malformed dates
 from pathlib import Path
 from types import MappingProxyType
@@ -517,6 +518,9 @@ class HardwareProfile:
     maximum_channel_count: int
     notes: str | None = None
     nominal_calibration_fallback: NominalCalibrationFallbackPolicy | None = None
+    sample_rate_range_hz: tuple[float, float] | None = dataclass_field(
+        default=None, metadata={"omit_if_none": True}
+    )
 
     def __post_init__(self) -> None:
         if self.schema_version != 1:
@@ -542,12 +546,33 @@ class HardwareProfile:
             set(self.application_supported_sample_rates_hz)
         ):
             raise ValueError("application-supported sample rates must be unique")
+        if self.sample_rate_range_hz is not None:
+            minimum, maximum = self.sample_rate_range_hz
+            _require_finite(minimum, "minimum sample rate", positive=True)
+            _require_finite(maximum, "maximum sample rate", positive=True)
+            if minimum > maximum or any(
+                not minimum <= rate <= maximum
+                for rate in self.application_supported_sample_rates_hz
+            ):
+                raise ValueError("sample-rate presets must be inside the supported rate range")
         if (
             isinstance(self.minimum_channel_count, bool)
             or self.minimum_channel_count <= 0
             or self.maximum_channel_count < self.minimum_channel_count
         ):
             raise ValueError("channel-count constraints are invalid")
+
+    def accepts_sample_rate(self, rate_hz: float) -> bool:
+        if self.sample_rate_range_hz is None:
+            return rate_hz in self.application_supported_sample_rates_hz
+        minimum, maximum = self.sample_rate_range_hz
+        return minimum <= rate_hz <= maximum
+
+    def sample_rate_requirement(self) -> str:
+        if self.sample_rate_range_hz is None:
+            return f"Use one of {list(self.application_supported_sample_rates_hz)}."
+        minimum, maximum = self.sample_rate_range_hz
+        return f"Enter a rate from {minimum!r} to {maximum:,.15g} Hz."
 
 
 @dataclass(frozen=True, slots=True)

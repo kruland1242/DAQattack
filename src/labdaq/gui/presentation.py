@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from threading import Event
 from typing import TYPE_CHECKING, Protocol
 
+from labdaq.application.configuration_workspace import onboard_voltage_profile
 from labdaq.domain.enums import SignalStage
 from labdaq.domain.plotting import PlotRepresentation
 from labdaq.domain.serialization import canonical_sha256
@@ -42,7 +43,11 @@ if TYPE_CHECKING:
         StartReadinessService,
     )
     from labdaq.application.review_service import SessionReviewService
-    from labdaq.application.session_catalog_service import SessionCatalog, SessionCatalogService
+    from labdaq.application.session_catalog_service import (
+        SessionCatalog,
+        SessionCatalogEntry,
+        SessionCatalogService,
+    )
     from labdaq.domain.models import HardwareProfile, ProcessingRecipeEnvelope
     from labdaq.domain.plotting import (
         ExportFormat,
@@ -53,7 +58,7 @@ if TYPE_CHECKING:
         SampleRange,
     )
     from labdaq.domain.qualification import QualificationPlan, QualificationReport
-    from labdaq.ports.daq import DaqDiscoveryReport, DaqValidationReport
+    from labdaq.ports.daq import DaqDeviceDescriptor, DaqDiscoveryReport, DaqValidationReport
     from labdaq.ports.operator import (
         LiveMetricSnapshot,
         LivePlotFrame,
@@ -142,6 +147,22 @@ class DesktopPresenter:
     def update_field(self, field_path: str, value: object) -> ConfigurationDraftSnapshot:
         return self.services.workspace.update_field(field_path, value)
 
+    def profile_for_draft(self, draft: ConfigurationDraftSnapshot) -> HardwareProfile:
+        return draft.profile or self.services.profile
+
+    def select_raw_profile(self, profile: HardwareProfile) -> ConfigurationDraftSnapshot:
+        return self.services.workspace.select_raw_profile(profile)
+
+    def profile_for_device(self, device: DaqDeviceDescriptor) -> HardwareProfile | None:
+        profile = self.services.profile
+        if any(configured.model == device.model for configured in profile.devices) and any(
+            module.model == configured.model and module.slot == configured.logical_slot
+            for module in device.modules
+            for configured in profile.modules
+        ):
+            return profile
+        return onboard_voltage_profile(device)
+
     def recipe_for_draft(
         self,
         draft: ConfigurationDraftSnapshot,
@@ -166,8 +187,7 @@ class DesktopPresenter:
         }
         return canonical_sha256(
             {
-                "hardware_profile_id": self.services.profile.hardware_profile_id,
-                "hardware_profile_revision": self.services.profile.profile_revision,
+                "hardware_profile": self.profile_for_draft(draft),
                 "experiment_hardware_profile_id": experiment.hardware_profile_id,
                 "compatible_profile_revision": experiment.compatible_profile_revision,
                 "acquisition": experiment.acquisition,
@@ -201,10 +221,14 @@ class DesktopPresenter:
         self.services.destination.refresh_identity()
 
     def refresh_hardware(self, draft: ConfigurationDraftSnapshot) -> HardwarePresentation:
-        if self.services.daq is None or draft.normalized is None:
+        if self.services.daq is None:
             return HardwarePresentation(unavailable=self.services.startup_message)
         discovery = self.services.daq.discover()
-        validation = self.services.daq.validate(self.services.profile, draft.normalized)
+        validation = (
+            self.services.daq.validate(self.profile_for_draft(draft), draft.normalized)
+            if draft.normalized is not None
+            else None
+        )
         return HardwarePresentation(
             discovery,
             validation,
@@ -220,17 +244,18 @@ class DesktopPresenter:
     ) -> ReadinessDecision:
         from labdaq.application.qualification_service import BuildQualificationPlan
 
+        profile = self.profile_for_draft(draft)
         plan = (
             BuildQualificationPlan().build(
                 self.services.qualification_plan,
-                self.services.profile,
+                profile,
                 draft.normalized,
             )
-            if draft.normalized is not None
+            if draft.normalized is not None and profile == self.services.profile
             else self.services.qualification_plan
         )
         return self.services.readiness.evaluate(
-            profile=self.services.profile,
+            profile=profile,
             draft=draft,
             destination=destination,
             discovery=hardware.discovery,
@@ -320,6 +345,11 @@ class DesktopPresenter:
         if self.services.catalog is None:
             raise RuntimeError("Session browsing requires the storage dependency")
         return self.services.catalog.scan(parent)
+
+    def discard_session(self, parent: Path, entry: SessionCatalogEntry) -> None:
+        if self.services.catalog is None:
+            raise RuntimeError("Discarding sessions requires the storage dependency")
+        self.services.catalog.discard(parent, entry)
 
     def request_launch(
         self,
@@ -425,7 +455,7 @@ class DesktopPresenter:
         decision = self.evaluate_open_readiness(draft, hardware)
         intent = self.services.readiness.request_open_acquisition_launch(
             decision,
-            profile=self.services.profile,
+            profile=self.profile_for_draft(draft),
             experiment=draft.normalized,
             hardware_validation=hardware.validation,
             recorded_channel_ids=draft.normalized.acquisition.channel_ids,

@@ -156,7 +156,7 @@ class DaqService:
                 remediation="Correct the reported hardware, experiment, or scenario mismatch.",
             )
         configuration = self._daq.configure(bounded_experiment)
-        events: list[DaqEvent] = []
+        events = list(configuration.warnings)
         chunks: list[np.ndarray] = []
         fault: DaqEvent | None = None
         chunk_count = 0

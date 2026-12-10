@@ -579,12 +579,12 @@ def validate_experiment_config(
                 list(acquisition_ids),
             )
         )
-    if config.acquisition.sample_rate_hz not in profile.application_supported_sample_rates_hz:
+    if not profile.accepts_sample_rate(config.acquisition.sample_rate_hz):
         issues.append(
             ValidationIssue(
                 "acquisition.sample_rate_hz",
                 "sample rate must be application-supported by the hardware profile",
-                f"Use one of {list(profile.application_supported_sample_rates_hz)}.",
+                profile.sample_rate_requirement(),
                 config.acquisition.sample_rate_hz,
             )
         )
